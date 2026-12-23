@@ -6,7 +6,7 @@
   let currentRecord = null;
 
   document.addEventListener("DOMContentLoaded", async () => {
-    QCLayout.mount("history");
+    QCLayout.mount("result");
     const params = new URLSearchParams(window.location.search);
     const id = params.get("id");
     if (!id) {

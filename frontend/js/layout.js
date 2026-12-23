@@ -11,23 +11,34 @@ window.QCLayout = (() => {
     { key: "settings", label: "Settings", labelTh: "ตั้งค่า", href: "settings.html", icon: "settings" },
   ];
 
+  const PAGE_META = {
+    home: { title: "Dashboard", sub: "ภาพรวมการตรวจสอบคุณภาพ", icon: "layout-dashboard" },
+    inspect: { title: "Inspection", sub: "ตรวจสอบคุณภาพชิ้นงาน", icon: "camera" },
+    result: { title: "Inspection Result", sub: "รายละเอียดผลการตรวจสอบ", icon: "clipboard-check" },
+    history: { title: "History", sub: "ประวัติการตรวจสอบทั้งหมด", icon: "history" },
+    settings: { title: "Settings", sub: "ตั้งค่าระบบและเทรนโมเดล AI", icon: "settings" },
+  };
+
   function mount(activeKey) {
-    // Inject matching Mobile Brand Header (shows on mobile, hidden on desktop where sidebar shows it)
+    const navActiveKey = activeKey === "result" ? "history" : activeKey;
+    const meta = PAGE_META[activeKey] || PAGE_META.home;
+
+    // Clean sticky Mobile Top Bar showing the current page name, icon & live model pill
     const appShell = document.querySelector(".app-shell");
     if (appShell && !document.getElementById("mobile-brand-bar")) {
       const bar = document.createElement("div");
       bar.id = "mobile-brand-bar";
       bar.className = "mobile-brand-bar";
       bar.innerHTML = `
-        <a href="index.html" class="mobile-brand-left">
+        <div class="mobile-brand-left">
           <div class="mobile-brand-icon">
-            <i data-lucide="clipboard-check"></i>
+            <i data-lucide="${meta.icon}"></i>
           </div>
           <div>
-            <div class="mobile-brand-title">QC Inspection</div>
-            <div class="mobile-brand-sub">YOLO · OpenCV · Supabase</div>
+            <div class="mobile-brand-title">${meta.title}</div>
+            <div class="mobile-brand-sub">${meta.sub}</div>
           </div>
-        </a>
+        </div>
         <span id="mobile-brand-pill" class="badge badge-neutral">Checking...</span>
       `;
       appShell.insertBefore(bar, appShell.firstChild);
@@ -42,13 +53,13 @@ window.QCLayout = (() => {
           </div>
           <div>
             <div class="sidebar-brand-title">QC Inspection</div>
-            <div class="sidebar-brand-sub">YOLO · OpenCV · Supabase</div>
+            <div class="sidebar-brand-sub">Quality Control System</div>
           </div>
         </div>
         <nav class="sidebar-nav">
           ${NAV_ITEMS.map(
             (n) => `
-            <a href="${n.href}" class="${n.key === activeKey ? "active" : ""}">
+            <a href="${n.href}" class="${n.key === navActiveKey ? "active" : ""}">
               <i data-lucide="${n.icon}"></i>
               <span>${n.label} <small style="opacity:0.65;font-weight:400;">· ${n.labelTh}</small></span>
             </a>`
@@ -71,7 +82,7 @@ window.QCLayout = (() => {
     if (bottomNav) {
       bottomNav.innerHTML = NAV_ITEMS.map(
         (n) => `
-        <a href="${n.href}" class="${n.key === activeKey ? "active" : ""}">
+        <a href="${n.href}" class="${n.key === navActiveKey ? "active" : ""}">
           <i data-lucide="${n.icon}"></i>
           <span>${n.label}</span>
         </a>`
