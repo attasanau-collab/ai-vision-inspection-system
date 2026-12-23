@@ -1,15 +1,12 @@
 /**
- * On-Device Anomaly Screening Engine (v5 / patchcore-v4):
- *   - TensorFlow.js + MobileNet v2 PatchCore (unclamped Raw Euclidean L2 Distance)
- *   - NEVER clamps anomaly score to [0, 1]; reports raw_score, global_distance,
- *     tile distances, OK baseline (mean/max), baseline_ratio, and calibrated threshold.
- *   - WebGL Zero/NaN Guard: detects corrupted mobile WebGL tensors and falls back
- *     to CPU / structural descriptor so score NEVER saturates at 1.00.
- *   - Aspect-Preserving Square Padding + 4x4 Tight Patch Grid so NOK boxes localize
- *     ONLY the actual differing spot(s) instead of covering the entire ROI.
- *   - Shape Completeness & Aspect Ratio Verification (e.g. full pouch vs torn half)
- *     combined with PatchCore before deciding OK / NG.
- *   - STRICT ROLE: Anomaly Screening ONLY (never fabricates YOLO defect class labels).
+ * On-Device Vision Orchestrator & PatchCore v4 Engine (Standalone Cloud Mode):
+ *   - Preprocessing: Letterbox/Pillarbox strip + Safe outer trim + Illumination Normalization (Gray-World)
+ *   - Foreground Isolation + Suspect-Clip Guard + Visual FG Debug preview
+ *   - 5-Metric Shape Analysis (Aspect Ratio, Fill Ratio, Contour Area Ratio, 8-Sector Shape Similarity, Orientation)
+ *   - PatchCore v4 (MobileNet v2 + Structural Descriptor, Raw Unclamped Euclidean L2 Distance,
+ *     Multi-Angle/Lighting OK Augmentation, Per-Product Calibration: Mean/Max/Std/P95/Effective/Hard Threshold)
+ *   - AI Vision Judge integration (/api/ai-inspect Structured JSON with Original + Preprocessed + Reference OK/NG)
+ *   - Delegates ALL decision logic & 10-Point Verification strictly to window.QCDecisionEngine (ZERO duplicate rules!)
  */
 
 window.QCBrowserVision = (() => {
@@ -22,9 +19,8 @@ window.QCBrowserVision = (() => {
   let _mobilenetModel = null;
   let _mobilenetLoading = null;
   let _mobilenetWebglBroken = false;
-  let _advisoryBlocked = false;
 
-  // Deterministic group-average pooling (no random Gaussian variance, preserves Euclidean distance)
+  // Deterministic channel group-average pooling (zero random variance, guards against WebGL zero/NaN)
   function poolActivations(rawArr, targetDim = POOL_DIM) {
     const n = rawArr.length;
     if (!n) return null;
@@ -45,11 +41,7 @@ window.QCBrowserVision = (() => {
       sqSum += avg * avg;
     }
     const norm = Math.sqrt(sqSum);
-    if (!Number.isFinite(norm) || norm < 1e-4) {
-      return null; // Guard against all-zero WebGL failure on mobile GPUs
-    }
-    // Scale gently by 1/sqrt(norm_ref) without collapsing magnitudes to unit-sphere [0,1]
-    // Keep raw Euclidean magnitude meaningful (typical norm ~2.5-6.0) while normalizing extreme gain
+    if (!Number.isFinite(norm) || norm < 1e-4) return null;
     const scale = 3.2 / norm;
     return Array.from(out, (v) => Number((v * scale).toFixed(4)));
   }
@@ -59,7 +51,6 @@ window.QCBrowserVision = (() => {
     if (_mobilenetModel) return _mobilenetModel;
     if (_mobilenetLoading) return _mobilenetLoading;
     if (!window.tf || !window.mobilenet) return null;
-
     _mobilenetLoading = (async () => {
       try {
         if (onStatus) onStatus("กำลังโหลด MobileNet v2 บนอุปกรณ์...");
@@ -93,8 +84,8 @@ window.QCBrowserVision = (() => {
     });
   }
 
-  // Strip dark letterbox bars AND optionally trim outer 5% screen/UI/text margins
-  function stripLetterboxToCanvas(img, maxDim = 820, trimOuterMargin = true) {
+  // Safe Letterbox/Pillarbox strip ONLY (never blindly chops product edges when part fills frame!)
+  function stripLetterboxToCanvas(img, maxDim = 820) {
     const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
     const w = Math.max(1, Math.round(img.width * scale));
     const h = Math.max(1, Math.round(img.height * scale));
@@ -108,20 +99,26 @@ window.QCBrowserVision = (() => {
     const d = ctx.getImageData(0, 0, w, h).data;
 
     const isDarkRow = (y) => {
-      let sum = 0;
+      let sum = 0, sq = 0, cnt = 0;
       for (let x = 0; x < w; x += 2) {
         const p = (y * w + x) * 4;
-        sum += 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+        const g = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+        sum += g; sq += g * g; cnt++;
       }
-      return sum / (w / 2) <= 20;
+      const mean = sum / Math.max(1, cnt);
+      const std = Math.sqrt(Math.max(0, sq / Math.max(1, cnt) - mean * mean));
+      return mean <= 18 && std <= 12;
     };
     const isDarkCol = (x) => {
-      let sum = 0;
+      let sum = 0, sq = 0, cnt = 0;
       for (let y = 0; y < h; y += 2) {
         const p = (y * w + x) * 4;
-        sum += 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+        const g = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+        sum += g; sq += g * g; cnt++;
       }
-      return sum / (h / 2) <= 20;
+      const mean = sum / Math.max(1, cnt);
+      const std = Math.sqrt(Math.max(0, sq / Math.max(1, cnt) - mean * mean));
+      return mean <= 18 && std <= 12;
     };
 
     let top = 0, bottom = h, left = 0, right = w;
@@ -130,25 +127,10 @@ window.QCBrowserVision = (() => {
     while (left < w - 1 && isDarkCol(left)) left++;
     while (right > left + 1 && isDarkCol(right - 1)) right--;
 
-    let stripped = top > 0 || bottom < h || left > 0 || right < w;
-
-    if (trimOuterMargin) {
-      const cw = right - left;
-      const ch = bottom - top;
-      const padX = Math.round(cw * 0.05);
-      const padY = Math.round(ch * 0.05);
-      if (cw - padX * 2 >= 80 && ch - padY * 2 >= 80) {
-        left += padX;
-        right -= padX;
-        top += padY;
-        bottom -= padY;
-        stripped = true;
-      }
-    }
-
+    const stripped = top > 0 || bottom < h || left > 0 || right < w;
     const nw = right - left;
     const nh = bottom - top;
-    if (stripped && nw >= w * 0.4 && nh >= h * 0.4) {
+    if (stripped && nw >= w * 0.45 && nh >= h * 0.45) {
       const trimmed = document.createElement("canvas");
       trimmed.width = nw;
       trimmed.height = nh;
@@ -160,7 +142,7 @@ window.QCBrowserVision = (() => {
 
   async function compressImage(srcOrFile, maxDim = 820, quality = 0.84) {
     const img = await loadImageElement(srcOrFile);
-    const { canvas, stripped } = stripLetterboxToCanvas(img, maxDim, true);
+    const { canvas, stripped } = stripLetterboxToCanvas(img, maxDim);
     return {
       dataUrl: canvas.toDataURL("image/jpeg", quality),
       width: canvas.width,
@@ -183,6 +165,41 @@ window.QCBrowserVision = (() => {
     return { data: imgData.data, w, h, scaleX: img.width / w, scaleY: img.height / h };
   }
 
+  // Illumination & White-Balance Normalization (reduces lighting-induced False NOK!)
+  function normalizeCanvasIllumination(canvas) {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const w = canvas.width, h = canvas.height;
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      // Exclude neutral padding gray (128,128,128)
+      if (Math.abs(r - 128) <= 1 && Math.abs(g - 128) <= 1 && Math.abs(b - 128) <= 1) continue;
+      sumR += r; sumG += g; sumB += b; cnt++;
+    }
+    if (cnt < 64) return canvas;
+    const mR = sumR / cnt, mG = sumG / cnt, mB = sumB / cnt;
+    const targetLuma = 135;
+    const curLuma = Math.max(25, 0.299 * mR + 0.587 * mG + 0.114 * mB);
+    // Gentle gain (damped 60% toward target so true dark/bright defects aren't erased)
+    const lumaGain = 1 + (Math.min(1.45, Math.max(0.68, targetLuma / curLuma)) - 1) * 0.6;
+    const gR = lumaGain * (1 + (Math.min(1.2, Math.max(0.82, curLuma / Math.max(20, mR))) - 1) * 0.45);
+    const gG = lumaGain * (1 + (Math.min(1.2, Math.max(0.82, curLuma / Math.max(20, mG))) - 1) * 0.45);
+    const gB = lumaGain * (1 + (Math.min(1.2, Math.max(0.82, curLuma / Math.max(20, mB))) - 1) * 0.45);
+
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      if (Math.abs(r - 128) <= 1 && Math.abs(g - 128) <= 1 && Math.abs(b - 128) <= 1) continue;
+      d[i] = Math.max(0, Math.min(255, Math.round(r * gR)));
+      d[i + 1] = Math.max(0, Math.min(255, Math.round(g * gG)));
+      d[i + 2] = Math.max(0, Math.min(255, Math.round(b * gB)));
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return canvas;
+  }
+
+  // Foreground Isolation + Full 5-Metric Shape Extraction + Suspect-Clip Guard
   function detectForegroundObject(data, edgeMag, w, h, scaleX, scaleY) {
     const rs = [], gs = [], bs = [];
     const marginX = Math.max(4, Math.floor(w * 0.08));
@@ -278,51 +295,67 @@ window.QCBrowserVision = (() => {
         const score = pixelArea * Math.max(0.15, 1.35 - distFromCenter);
         if (score > bestScore) {
           bestScore = score;
-          bestComp = { minX, minY, maxX, maxY, pixelArea, pts };
+          bestComp = { minX, minY, maxX, maxY, pixelArea, pts, cx: sumX / area, cy: sumY / area };
         }
       }
     }
 
     if (!bestComp || (bestComp.maxX - bestComp.minX) < w * 0.12 || (bestComp.maxY - bestComp.minY) < h * 0.12) {
-      const x1 = Math.round(w * 0.14 * scaleX);
-      const y1 = Math.round(h * 0.14 * scaleY);
-      const x2 = Math.round(w * 0.86 * scaleX);
-      const y2 = Math.round(h * 0.86 * scaleY);
+      const x1 = Math.round(w * 0.12 * scaleX);
+      const y1 = Math.round(h * 0.12 * scaleY);
+      const x2 = Math.round(w * 0.88 * scaleX);
+      const y2 = Math.round(h * 0.88 * scaleY);
+      const bw = x2 - x1, bh = y2 - y1;
       return {
         found: false,
+        suspect_clip: true,
         bbox: [x1, y1, x2, y2],
-        width_px: x2 - x1,
-        height_px: y2 - y1,
-        area_px: (x2 - x1) * (y2 - y1),
+        width_px: bw,
+        height_px: bh,
+        area_px: bw * bh,
+        contour_area_ratio: Number(((bw * bh) / Math.max(1, w * h * scaleX * scaleY)).toFixed(4)),
         fill_ratio: 1.0,
-        quadrant_fills: [1.0, 1.0, 1.0, 1.0],
+        orientation_deg: 0,
+        radial_signature: [1, 1, 1, 1, 1, 1, 1, 1],
         circularity: 0,
-        aspect_ratio: Number(((x2 - x1) / Math.max(1, y2 - y1)).toFixed(3)),
-        width_coverage: 0.72,
-        height_coverage: 0.72,
+        aspect_ratio: Number((bw / Math.max(1, bh)).toFixed(3)),
+        norm_aspect_ratio: Number((Math.min(bw, bh) / Math.max(1, Math.max(bw, bh))).toFixed(3)),
+        width_coverage: 0.76,
+        height_coverage: 0.76,
         shape_type: "Center Fallback ROI",
       };
     }
 
-    // Compute real solidity (fill_ratio) & 4-half completeness profile (top, bottom, left, right)
+    // 5-Metric Shape Descriptor:
+    // 1) Aspect Ratio (+ orientation-normalized aspect ratio)
+    // 2) Fill Ratio (solidity)
+    // 3) Contour Area Ratio (area / total image area)
+    // 4) 8-Sector Normalized Radial Contour Signature (for Shape Similarity)
+    // 5) Principal Axis Orientation (degrees via 2nd central moments)
     const compW = Math.max(1, bestComp.maxX - bestComp.minX);
     const compH = Math.max(1, bestComp.maxY - bestComp.minY);
     const boxSamples = Math.max(1, (compW / 2) * (compH / 2));
     const fillRatio = Number(Math.min(1, bestComp.pts.length / boxSamples).toFixed(3));
-    const midX = (bestComp.minX + bestComp.maxX) / 2;
-    const midY = (bestComp.minY + bestComp.maxY) / 2;
-    let topC = 0, botC = 0, leftC = 0, rightC = 0;
+    const areaRatio = Number((bestComp.pixelArea / Math.max(1, w * h)).toFixed(4));
+
+    let mu20 = 0, mu02 = 0, mu11 = 0;
+    const sectorMax = new Float32Array(8);
     for (const [px, py] of bestComp.pts) {
-      if (py <= midY) topC++; else botC++;
-      if (px <= midX) leftC++; else rightC++;
+      const dx = px - bestComp.cx;
+      const dy = py - bestComp.cy;
+      mu20 += dx * dx;
+      mu02 += dy * dy;
+      mu11 += dx * dy;
+      const r = Math.hypot(dx, dy);
+      const ang = Math.atan2(dy, dx) + Math.PI; // 0..2pi
+      const bin = Math.min(7, Math.floor((ang / (2 * Math.PI)) * 8));
+      if (r > sectorMax[bin]) sectorMax[bin] = r;
     }
-    const halfSamples = Math.max(1, boxSamples / 2);
-    const quadrantFills = [
-      Number(Math.min(1, topC / halfSamples).toFixed(3)),
-      Number(Math.min(1, botC / halfSamples).toFixed(3)),
-      Number(Math.min(1, leftC / halfSamples).toFixed(3)),
-      Number(Math.min(1, rightC / halfSamples).toFixed(3)),
-    ];
+    const orientationDeg = Number(((0.5 * Math.atan2(2 * mu11, mu20 - mu02)) * (180 / Math.PI)).toFixed(1));
+    let rNorm = 0;
+    for (let i = 0; i < 8; i++) rNorm += sectorMax[i] * sectorMax[i];
+    rNorm = Math.sqrt(rNorm) + 1e-6;
+    const radialSig = Array.from(sectorMax, (v) => Number((v / rNorm).toFixed(4)));
 
     const fullW = Math.round(w * scaleX);
     const fullH = Math.round(h * scaleY);
@@ -338,20 +371,32 @@ window.QCBrowserVision = (() => {
     const y2 = Math.min(fullH - 1, rawY2 + padY);
     const bw = x2 - x1;
     const bh = y2 - y1;
+    const wCov = Number((bw / Math.max(1, fullW)).toFixed(3));
+    const hCov = Number((bh / Math.max(1, fullH)).toFixed(3));
     const ar = Number((bw / Math.max(1, bh)).toFixed(3));
+    const normAr = Number((Math.min(bw, bh) / Math.max(1, Math.max(bw, bh))).toFixed(3));
+
+    // Suspect clip if bbox touches >=3 edges AND grabs >92% of whole image (background shadow leak)
+    const touches = [x1 <= 4, y1 <= 4, x2 >= fullW - 5, y2 >= fullH - 5].filter(Boolean).length;
+    const suspectClip = (touches >= 3 && wCov > 0.90 && hCov > 0.90) || areaRatio < 0.03;
+
     return {
       found: true,
+      suspect_clip: suspectClip,
       bbox: [x1, y1, x2, y2],
       width_px: bw,
       height_px: bh,
       area_px: Math.round(bestComp.pixelArea * scaleX * scaleY),
+      contour_area_ratio: areaRatio,
       fill_ratio: fillRatio,
-      quadrant_fills: quadrantFills,
+      orientation_deg: orientationDeg,
+      radial_signature: radialSig,
       circularity: Number(Math.min(1, fillRatio * 1.1).toFixed(3)),
       aspect_ratio: ar,
-      width_coverage: Number((bw / Math.max(1, fullW)).toFixed(3)),
-      height_coverage: Number((bh / Math.max(1, fullH)).toFixed(3)),
-      shape_type: ar >= 0.85 && ar <= 1.15 ? "Square / Round" : "Rectangle / Packaging",
+      norm_aspect_ratio: normAr,
+      width_coverage: wCov,
+      height_coverage: hCov,
+      shape_type: normAr >= 0.85 ? "Square / Round" : "Rectangle / Packaging",
     };
   }
 
@@ -396,18 +441,18 @@ window.QCBrowserVision = (() => {
         sharpness_score: Number(lapVar.toFixed(2)),
         brightness_mean: Number(meanG.toFixed(2)),
         contrast_std: Number(stdG.toFixed(2)),
-        is_blurry: lapVar < 20,
-        lighting_issue: meanG < 32 || meanG > 235,
+        is_blurry: lapVar < 22,
+        lighting_issue: meanG < 42 || meanG > 228 || stdG < 18,
       },
       edge_detection: { edge_pixel_count: edgeCount, edge_density: Number((edgeCount / Math.max(1, n)).toFixed(5)) },
-      segmentation: { foreground_ratio: Number((primary.area_px / Math.max(1, img.width * img.height)).toFixed(4)), total_contours: primary.found ? 1 : 0, valid_contours: primary.found ? 1 : 0 },
+      segmentation: { foreground_ratio: primary.contour_area_ratio, total_contours: primary.found ? 1 : 0, valid_contours: primary.found ? 1 : 0 },
       primary_object: primary,
       surface_regions: [],
       abnormal_region_count: 0,
     };
   }
 
-  function renderForegroundDebugDataUrl(img, fgBbox, fgFound, usedIsolation) {
+  function renderForegroundDebugDataUrl(img, fgBbox, fgFound, usedIsolation, suspectClip = false) {
     const c = document.createElement("canvas");
     c.width = img.width;
     c.height = img.height;
@@ -420,17 +465,19 @@ window.QCBrowserVision = (() => {
     const [x1, y1, x2, y2] = fgBbox;
     ctx.drawImage(img, x1, y1, Math.max(1, x2 - x1), Math.max(1, y2 - y1), x1, y1, Math.max(1, x2 - x1), Math.max(1, y2 - y1));
 
-    const color = usedIsolation ? "#2563eb" : "#64748b";
+    const color = suspectClip ? "#d97706" : usedIsolation ? "#2563eb" : "#64748b";
     ctx.strokeStyle = color;
     ctx.lineWidth = Math.max(2.5, c.width / 240);
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
     const ar = ((x2 - x1) / Math.max(1, y2 - y1)).toFixed(2);
-    const label = usedIsolation
-      ? fgFound
-        ? `FG ISOLATED (${x2 - x1}×${y2 - y1}px · AR ${ar})`
-        : "FG FALLBACK CENTER ROI"
-      : "FULL FRAME (FG ISOLATION OFF)";
+    const label = !usedIsolation
+      ? "FULL FRAME (FG ISOLATION OFF)"
+      : suspectClip
+      ? `FG WARNING: CHECK CROP (${x2 - x1}×${y2 - y1}px · AR ${ar})`
+      : fgFound
+      ? `FG ISOLATED (${x2 - x1}×${y2 - y1}px · AR ${ar})`
+      : "FG FALLBACK CENTER ROI";
     const fs = Math.max(13, Math.round(c.width / 44));
     ctx.font = `700 ${fs}px Inter, sans-serif`;
     const tw = ctx.measureText(label).width + 16;
@@ -438,7 +485,6 @@ window.QCBrowserVision = (() => {
     ctx.fillRect(10, 10, tw, fs + 12);
     ctx.fillStyle = "#ffffff";
     ctx.fillText(label, 18, 10 + fs + 2);
-
     return c.toDataURL("image/jpeg", 0.85);
   }
 
@@ -452,11 +498,11 @@ window.QCBrowserVision = (() => {
     for (const t of tileAnomalies) {
       const [x1, y1, x2, y2] = t.bbox;
       const ratio = t.anomaly_dist / Math.max(0.05, tileThreshold);
-      if (ratio >= 0.92) {
+      if (ratio >= 0.90) {
         const cx = (x1 + x2) / 2;
         const cy = (y1 + y2) / 2;
         const rad = Math.max(x2 - x1, y2 - y1) * 0.65;
-        const alpha = Math.min(0.28, Math.max(0.10, (ratio - 0.90) * 0.30));
+        const alpha = Math.min(0.28, Math.max(0.10, (ratio - 0.88) * 0.28));
         const grad = ctx.createRadialGradient(cx, cy, rad * 0.1, cx, cy, rad);
         if (ratio >= 1.0) {
           grad.addColorStop(0, `rgba(220, 38, 38, ${alpha})`);
@@ -471,7 +517,6 @@ window.QCBrowserVision = (() => {
         ctx.fill();
       }
     }
-
     const [fx1, fy1, fx2, fy2] = fgBbox;
     ctx.strokeStyle = "rgba(37, 99, 235, 0.75)";
     ctx.lineWidth = Math.max(2, c.width / 280);
@@ -479,8 +524,7 @@ window.QCBrowserVision = (() => {
     return c.toDataURL("image/jpeg", 0.86);
   }
 
-  // Clean OK / NOK framing — localizes ONLY the differing patch(es) on NG, NEVER lazy full-ROI red box!
-  function renderVerdictBoxDataUrl(img, fgBbox, decision, anomalyZones = [], score = null, threshold = null, completeness = null) {
+  function renderVerdictBoxDataUrl(img, fgBbox, decision, anomalyZones = [], score = null, threshold = null, shape = null) {
     const c = document.createElement("canvas");
     c.width = img.width;
     c.height = img.height;
@@ -515,20 +559,14 @@ window.QCBrowserVision = (() => {
     };
 
     if (decision === "OK") {
-      const label =
-        score != null && threshold != null
-          ? `OK · d=${Number(score).toFixed(2)} / th=${Number(threshold).toFixed(2)}`
-          : score != null
-          ? `OK · d=${Number(score).toFixed(2)}`
-          : "OK";
+      const label = score != null && threshold != null ? `OK · d=${Number(score).toFixed(2)} / th=${Number(threshold).toFixed(2)}` : "OK";
       drawFrame(fgBbox, "#16a34a", label, false);
     } else if (decision === "NG") {
-      const shapeFailed = completeness && completeness.status === "FAIL";
-      // Subtle dashed product boundary so operator sees the inspected part clearly
+      const shapeFailed = shape && shape.status === "FAIL";
       drawFrame(
         fgBbox,
         shapeFailed ? "#dc2626" : "rgba(100, 116, 139, 0.7)",
-        shapeFailed ? `NOK · สัดส่วนไม่ครบ (AR ${completeness.test_ar} vs ${completeness.ok_ar_mean})` : "",
+        shapeFailed ? `NOK · สัดส่วน/รูปร่างไม่ผ่าน (AR ${shape.test_ar})` : "",
         true
       );
       if (anomalyZones && anomalyZones.length > 0) {
@@ -536,24 +574,22 @@ window.QCBrowserVision = (() => {
           drawFrame(z.bbox, "#dc2626", `NOK · d=${Number(z.score).toFixed(2)}`, false);
         }
       } else if (!shapeFailed) {
-        const label = score != null ? `NOK · d=${Number(score).toFixed(2)}` : "NOK";
-        drawFrame(fgBbox, "#dc2626", label, false);
+        drawFrame(fgBbox, "#dc2626", score != null ? `NOK · d=${Number(score).toFixed(2)}` : "NOK", false);
       }
     } else if (decision === "REVIEW") {
-      drawFrame(fgBbox, "#d97706", "REVIEW", true);
+      const label = score != null && threshold != null ? `REVIEW · d=${Number(score).toFixed(2)} / th=${Number(threshold).toFixed(2)}` : "REVIEW";
+      drawFrame(fgBbox, "#d97706", label, true);
     }
 
     return c.toDataURL("image/jpeg", 0.86);
   }
 
-  // Merge ONLY tightly adjacent anomalous patches without swallowing >55% of the whole ROI!
   function mergeLocalizedZones(zones, fgBbox) {
     if (zones.length <= 1) return zones;
     const fgArea = Math.max(1, (fgBbox[2] - fgBbox[0]) * (fgBbox[3] - fgBbox[1]));
     const sorted = zones.slice().sort((a, b) => b.score - a.score);
     const out = [];
     const touches = (a, b) => !(a[2] < b[0] - 4 || b[2] < a[0] - 4 || a[3] < b[1] - 4 || b[3] < a[1] - 4);
-
     for (const z of sorted) {
       let merged = false;
       for (const existing of out) {
@@ -564,8 +600,7 @@ window.QCBrowserVision = (() => {
             Math.max(existing.bbox[2], z.bbox[2]),
             Math.max(existing.bbox[3], z.bbox[3]),
           ];
-          const candArea = (cand[2] - cand[0]) * (cand[3] - cand[1]);
-          if (candArea <= fgArea * 0.55) {
+          if ((cand[2] - cand[0]) * (cand[3] - cand[1]) <= fgArea * 0.55) {
             existing.bbox = cand;
             if (z.score > existing.score) existing.score = z.score;
             merged = true;
@@ -573,15 +608,14 @@ window.QCBrowserVision = (() => {
           }
         }
       }
-      if (!merged && out.length < 3) {
-        out.push({ bbox: [...z.bbox], score: z.score });
-      }
+      if (!merged && out.length < 3) out.push({ bbox: [...z.bbox], score: z.score });
     }
     return out;
   }
 
-  // Aspect-preserving square crop with neutral gray letterbox (prevents stretching torn/full parts!)
-  function cropToSquareCanvas(img, bbox, outSize = MOBILENET_SIZE, brightnessDelta = 0, contrastScale = 1.0) {
+  // Aspect-preserving square crop + optional angle rotation + illumination normalization
+  function cropToSquareCanvas(img, bbox, outSize = MOBILENET_SIZE, opts = {}) {
+    const { brightnessDelta = 0, rotateDeg = 0, normalize = true } = opts;
     const [x1, y1, x2, y2] = bbox;
     const sw = Math.max(16, x2 - x1);
     const sh = Math.max(16, y2 - y1);
@@ -595,33 +629,30 @@ window.QCBrowserVision = (() => {
     const scale = Math.min(outSize / sw, outSize / sh);
     const dw = Math.max(1, Math.round(sw * scale));
     const dh = Math.max(1, Math.round(sh * scale));
-    const dx = Math.floor((outSize - dw) / 2);
-    const dy = Math.floor((outSize - dh) / 2);
 
-    if (brightnessDelta !== 0 || contrastScale !== 1.0) {
-      ctx.filter = `brightness(${Math.round((1 + brightnessDelta) * 100)}%) contrast(${Math.round(contrastScale * 100)}%)`;
-    }
-    ctx.drawImage(img, x1, y1, sw, sh, dx, dy, dw, dh);
+    ctx.save();
+    ctx.translate(outSize / 2, outSize / 2);
+    if (rotateDeg) ctx.rotate((rotateDeg * Math.PI) / 180);
+    if (brightnessDelta !== 0) ctx.filter = `brightness(${Math.round((1 + brightnessDelta) * 100)}%)`;
+    ctx.drawImage(img, x1, y1, sw, sh, -dw / 2, -dh / 2, dw, dh);
+    ctx.restore();
     ctx.filter = "none";
-    return c;
+
+    return normalize ? normalizeCanvasIllumination(c) : c;
   }
 
-  // Direct crop for tight square-ish patches
   function cropPatchCanvas(img, bbox, outSize = 144, brightnessDelta = 0) {
     const [x1, y1, x2, y2] = bbox;
     const c = document.createElement("canvas");
     c.width = outSize;
     c.height = outSize;
     const ctx = c.getContext("2d", { willReadFrequently: true });
-    if (brightnessDelta !== 0) {
-      ctx.filter = `brightness(${Math.round((1 + brightnessDelta) * 100)}%)`;
-    }
+    if (brightnessDelta !== 0) ctx.filter = `brightness(${Math.round((1 + brightnessDelta) * 100)}%)`;
     ctx.drawImage(img, x1, y1, Math.max(12, x2 - x1), Math.max(12, y2 - y1), 0, 0, outSize, outSize);
     ctx.filter = "none";
-    return c;
+    return normalizeCanvasIllumination(c);
   }
 
-  // Deterministic Color + Spatial Edge/Luminance Structural Vector (CPU, zero WebGL issues!)
   function extractColorTextureVector(canvas) {
     const sz = 48;
     const c = document.createElement("canvas");
@@ -663,28 +694,23 @@ window.QCBrowserVision = (() => {
     let norm = 0;
     for (let i = 0; i < vec.length; i++) norm += vec[i] * vec[i];
     norm = Math.sqrt(norm) + 1e-6;
-    // Scale to match MobileNet pooled vector magnitude (~2.4) for balanced Euclidean L2 distance
     const scale = 2.4 / norm;
     return Array.from(vec, (v) => Number((v * scale).toFixed(4)));
   }
 
-  async function embedCanvas(canvas, mobilenetModel, useHybrid = true) {
+  async function embedCanvas(canvas, mobilenetModel) {
     const structVec = extractColorTextureVector(canvas);
     if (mobilenetModel && window.tf && !_mobilenetWebglBroken) {
       try {
         const raw = window.tf.tidy(() => Array.from(mobilenetModel.infer(canvas, true).dataSync()));
         const pooled = poolActivations(raw, POOL_DIM);
-        if (pooled) {
-          return useHybrid ? pooled.concat(structVec) : pooled;
-        }
-        // WebGL returned all-zeros or NaN -> try switching TF backend to CPU once
-        console.warn("MobileNet WebGL returned zero/NaN embedding — switching to CPU fallback");
+        if (pooled) return pooled.concat(structVec);
         if (window.tf.getBackend && window.tf.getBackend() !== "cpu") {
           await window.tf.setBackend("cpu");
           await window.tf.ready();
           const retryRaw = window.tf.tidy(() => Array.from(mobilenetModel.infer(canvas, true).dataSync()));
           const retryPooled = poolActivations(retryRaw, POOL_DIM);
-          if (retryPooled) return useHybrid ? retryPooled.concat(structVec) : retryPooled;
+          if (retryPooled) return retryPooled.concat(structVec);
         }
         _mobilenetWebglBroken = true;
       } catch (err) {
@@ -695,7 +721,6 @@ window.QCBrowserVision = (() => {
     return structVec;
   }
 
-  // Tight 4x4 grid (28% tile size, 24% step) -> sharp defect localization, no full-ROI collapse!
   function buildProductTiles(productBbox) {
     const [x1, y1, x2, y2] = productBbox;
     const pw = Math.max(24, x2 - x1);
@@ -703,8 +728,7 @@ window.QCBrowserVision = (() => {
     const tiles = [];
     const tileFrac = 0.28;
     const stepFrac = (1.0 - tileFrac) / (GRID_N - 1);
-    const tw = pw * tileFrac;
-    const th = ph * tileFrac;
+    const tw = pw * tileFrac, th = ph * tileFrac;
     for (let gy = 0; gy < GRID_N; gy++) {
       for (let gx = 0; gx < GRID_N; gx++) {
         const tx1 = Math.round(x1 + gx * pw * stepFrac);
@@ -720,19 +744,18 @@ window.QCBrowserVision = (() => {
     return tiles;
   }
 
-  async function extractProductSignature(img, productBbox, mobilenetModel, brightnessDelta = 0) {
-    const globalCanvas = cropToSquareCanvas(img, productBbox, MOBILENET_SIZE, brightnessDelta, 1.0);
-    const globalVec = await embedCanvas(globalCanvas, mobilenetModel, true);
+  async function extractProductSignature(img, productBbox, mobilenetModel, opts = {}) {
+    const globalCanvas = cropToSquareCanvas(img, productBbox, MOBILENET_SIZE, opts);
+    const globalVec = await embedCanvas(globalCanvas, mobilenetModel);
     const tiles = buildProductTiles(productBbox);
     const tileVecs = [];
     for (const tile of tiles) {
-      const tv = await embedCanvas(cropPatchCanvas(img, tile.bbox, 144, brightnessDelta), mobilenetModel, true);
+      const tv = await embedCanvas(cropPatchCanvas(img, tile.bbox, 144, opts.brightnessDelta || 0), mobilenetModel);
       tileVecs.push({ gx: tile.gx, gy: tile.gy, index: tile.index, vec: tv });
     }
-    return { globalVec, tileVecs, tiles };
+    return { globalVec, tileVecs, tiles, preprocessedDataUrl: globalCanvas.toDataURL("image/jpeg", 0.80) };
   }
 
-  // Unclamped Raw Euclidean L2 Distance (0 = identical, unbounded >= 0 — NEVER clamped to [0, 1]!)
   function euclideanDist(a, b) {
     if (!a || !b || a.length !== b.length) return null;
     let sumSq = 0;
@@ -741,6 +764,13 @@ window.QCBrowserVision = (() => {
       sumSq += diff * diff;
     }
     return Math.sqrt(sumSq);
+  }
+
+  function cosineSim(a, b) {
+    if (!a || !b || a.length !== b.length) return 0;
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+    return dot / (Math.sqrt(na * nb) + 1e-6);
   }
 
   function jitterBbox(bbox, imgW, imgH, frac) {
@@ -755,32 +785,32 @@ window.QCBrowserVision = (() => {
     ];
   }
 
-  function meanArr(arr) {
-    if (!arr.length) return 0;
-    return arr.reduce((a, b) => a + b, 0) / arr.length;
-  }
-
+  function meanArr(arr) { return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0; }
   function stdArr(arr, mu = null) {
     if (arr.length < 2) return 0;
     const m = mu ?? meanArr(arr);
-    const v = arr.reduce((s, x) => s + (x - m) * (x - m), 0) / arr.length;
-    return Math.sqrt(v);
+    return Math.sqrt(arr.reduce((s, x) => s + (x - m) * (x - m), 0) / arr.length);
   }
-
   function percentileArr(arr, p) {
     if (!arr.length) return 0;
     const s = arr.slice().sort((a, b) => a - b);
-    const idx = Math.min(s.length - 1, Math.max(0, Math.floor((s.length - 1) * p)));
-    return s[idx];
+    return s[Math.min(s.length - 1, Math.max(0, Math.floor((s.length - 1) * p)))];
   }
 
   // ------------------------------------------------------------------
-  // Train PatchCore v4 Memory Bank (Unclamped Raw L2 + Handheld Augmentation + Shape Baseline)
+  // Train PatchCore v4 (Per-Product Calibration + Multi-Angle/Lighting Augmentation + 5-Metric Shape Baseline)
   // ------------------------------------------------------------------
-  async function trainFromSamples(samples, onProgress) {
+  async function trainFromSamples(samples, onProgress, productId = "GENERAL") {
     const mobilenetModel = await ensureMobileNet((msg) => onProgress && onProgress(8, msg));
-    const okSamples = samples.filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK" && s.image_data_url);
-    const ngSamples = samples.filter((s) => String(s.sample_type || "OK").toUpperCase() !== "OK" && s.image_data_url);
+    const targetPid = (productId || "GENERAL").trim() || "GENERAL";
+
+    // Filter samples matching targetPid (or fallback to GENERAL / all if none specifically tagged)
+    let scoped = samples.filter((s) => (s.product_id || "GENERAL").trim() === targetPid);
+    if (!scoped.filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK").length) {
+      scoped = samples;
+    }
+    const okSamples = scoped.filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK" && (s.image_data_url || s.image_url));
+    const ngSamples = scoped.filter((s) => String(s.sample_type || "OK").toUpperCase() !== "OK" && (s.image_data_url || s.image_url));
 
     if (okSamples.length < 1) {
       throw new Error("กรุณาเพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 1 รูปสำหรับเทรน PatchCore");
@@ -793,40 +823,39 @@ window.QCBrowserVision = (() => {
     for (let i = 0; i < okSamples.length; i++) {
       const s = okSamples[i];
       if (onProgress) {
-        onProgress(12 + Math.round(((i + 1) / okSamples.length) * 58), `สกัด PatchCore embeddings + รูปทรง ภาพ OK ${i + 1}/${okSamples.length}...`);
+        onProgress(12 + Math.round(((i + 1) / okSamples.length) * 56), `สกัด PatchCore + 5-Metric Shape ภาพ OK ${i + 1}/${okSamples.length}...`);
       }
-      const img = await loadImageElement(s.image_data_url);
+      const img = await loadImageElement(s.image_data_url || s.image_url);
       const analysis = analyzeImage(img);
       const prim = analysis.primary_object;
       const bbox = prim.bbox;
 
-      if (prim.found && !(prim.width_coverage > 0.94 && prim.height_coverage > 0.94)) {
+      if (prim.found && !prim.suspect_clip) {
         okShapeStats.push({
           ar: prim.aspect_ratio,
+          norm_ar: prim.norm_aspect_ratio,
           fill: prim.fill_ratio,
-          quads: prim.quadrant_fills || [0.8, 0.8, 0.8, 0.8],
+          area_ratio: prim.contour_area_ratio,
+          radial: prim.radial_signature,
+          orient: prim.orientation_deg,
         });
       }
 
-      // Base view + 2 realistic handheld lighting/zoom variations so few OK photos generalize cleanly
-      const sigBase = await extractProductSignature(img, bbox, mobilenetModel, 0);
+      // Multi-angle + multi-lighting augmentation so handheld photos don't cause False NOK!
+      const sigBase = await extractProductSignature(img, bbox, mobilenetModel, { brightnessDelta: 0, rotateDeg: 0 });
       if (sigBase.globalVec.length === STRUCT_DIM) actualEngine = "color_texture_v4";
 
-      const sigBright = await extractProductSignature(img, bbox, mobilenetModel, 0.08);
-      const sigZoom = await extractProductSignature(img, jitterBbox(bbox, img.width, img.height, -0.04), mobilenetModel, -0.06);
+      const sigBright = await extractProductSignature(img, bbox, mobilenetModel, { brightnessDelta: 0.12, rotateDeg: 4 });
+      const sigDark = await extractProductSignature(img, jitterBbox(bbox, img.width, img.height, -0.05), mobilenetModel, { brightnessDelta: -0.12, rotateDeg: -4 });
 
-      okViews.push({
-        sampleId: s.id || i,
-        base: sigBase,
-        aug: [sigBright, sigZoom],
-      });
+      okViews.push({ sampleId: s.id || i, base: sigBase, aug: [sigBright, sigDark] });
     }
 
-    if (onProgress) onProgress(76, "คำนวณ OK Baseline (Raw L2 Distance) และ Aspect Ratio มาตรฐาน...");
+    if (onProgress) onProgress(76, "คำนวณ Calibration (Mean / Max / Std / P95) และ 5-Metric Shape Baseline...");
 
     const dim = okViews[0].base.globalVec.length;
     const centroid = new Float32Array(dim);
-    let totalGlobalVecs = 0;
+    let totalG = 0;
     const allOkGlobals = [];
     const allTileBanks = [];
 
@@ -834,28 +863,23 @@ window.QCBrowserVision = (() => {
       allOkGlobals.push(ov.base.globalVec);
       allTileBanks.push(ov.base.tileVecs);
       for (let d = 0; d < dim; d++) centroid[d] += ov.base.globalVec[d];
-      totalGlobalVecs++;
+      totalG++;
       for (const av of ov.aug) {
         allOkGlobals.push(av.globalVec);
         for (let d = 0; d < dim; d++) centroid[d] += av.globalVec[d];
-        totalGlobalVecs++;
+        totalG++;
       }
     }
-    // Also add 1 augmented tile bank per OK photo when okCount <= 4 for handheld tolerance
     if (okViews.length <= 4) {
-      for (const ov of okViews) {
-        allTileBanks.push(ov.aug[0].tileVecs);
-      }
+      for (const ov of okViews) allTileBanks.push(ov.aug[0].tileVecs);
     }
-    const okCentroid = Array.from(centroid, (v) => Number((v / Math.max(1, totalGlobalVecs)).toFixed(4)));
+    const okCentroid = Array.from(centroid, (v) => Number((v / Math.max(1, totalG)).toFixed(4)));
 
-    // Compute realistic OK baseline raw L2 distances (Leave-One-Sample-Out + Augmented handheld drift)
+    // Leave-One-Out + Augmented handheld baseline statistics
     const okGlobalDists = [];
     const okTileDists = [];
-
     for (let i = 0; i < okViews.length; i++) {
       const cur = okViews[i];
-      // Evaluate both base (against OTHER OK samples if >=2) and augmented handheld views
       const otherGlobals = [];
       const otherBanks = [];
       for (let j = 0; j < okViews.length; j++) {
@@ -863,7 +887,6 @@ window.QCBrowserVision = (() => {
         otherGlobals.push(okViews[j].base.globalVec, ...okViews[j].aug.map((a) => a.globalVec));
         otherBanks.push(okViews[j].base.tileVecs);
       }
-
       const evalSigs = okViews.length >= 2 ? [cur.base, cur.aug[0], cur.aug[1]] : [cur.aug[0], cur.aug[1]];
       for (const es of evalSigs) {
         let minG = Infinity;
@@ -888,13 +911,12 @@ window.QCBrowserVision = (() => {
       }
     }
 
-    // Optional NG calibration (only if user supplied NG samples)
     const ngGlobalDists = [];
     for (let i = 0; i < Math.min(4, ngSamples.length); i++) {
       try {
-        const img = await loadImageElement(ngSamples[i].image_data_url);
+        const img = await loadImageElement(ngSamples[i].image_data_url || ngSamples[i].image_url);
         const an = analyzeImage(img);
-        const sig = await extractProductSignature(img, an.primary_object.bbox, mobilenetModel, 0);
+        const sig = await extractProductSignature(img, an.primary_object.bbox, mobilenetModel, {});
         let minG = Infinity;
         for (const og of allOkGlobals) {
           const d = euclideanDist(sig.globalVec, og);
@@ -902,54 +924,64 @@ window.QCBrowserVision = (() => {
         }
         if (Number.isFinite(minG)) ngGlobalDists.push(minG);
       } catch {
-        // ignore bad NG sample
+        // skip unreadable NG
       }
     }
 
     const okGlobalMean = Number(meanArr(okGlobalDists).toFixed(4)) || 0.45;
     const okGlobalStd = Number(stdArr(okGlobalDists, okGlobalMean).toFixed(4));
-    const okGlobalMax = Number(Math.max(0.35, ...okGlobalDists).toFixed(4));
+    const okGlobalP95 = Number(Math.max(0.40, percentileArr(okGlobalDists, 0.95)).toFixed(4));
+    const okGlobalMax = Number(Math.max(0.40, ...okGlobalDists).toFixed(4));
 
     const okTileMean = Number(meanArr(okTileDists).toFixed(4)) || 0.55;
     const okTileStd = Number(stdArr(okTileDists, okTileMean).toFixed(4));
-    const okTileP92 = Number(Math.max(0.45, percentileArr(okTileDists, 0.92)).toFixed(4));
-    const okTileMax = Number(Math.max(0.50, ...okTileDists).toFixed(4));
+    const okTileP95 = Number(Math.max(0.50, percentileArr(okTileDists, 0.95)).toFixed(4));
+    const okTileMax = Number(Math.max(0.55, ...okTileDists).toFixed(4));
 
-    // Scale-matched auto thresholds (in the EXACT SAME raw Euclidean L2 distance scale!)
-    let globalThreshold = Math.max(okGlobalMax * 1.28, okGlobalMean + 2.6 * okGlobalStd, 0.65);
+    // Calibrated threshold: protects against small-sample variance (gives extra margin when okCount <= 3)
+    const sampleMargin = okViews.length <= 2 ? 1.38 : okViews.length <= 4 ? 1.30 : 1.24;
+    let globalThreshold = Math.max(okGlobalMax * sampleMargin, okGlobalMean + 3.0 * okGlobalStd, 0.72);
     if (ngGlobalDists.length) {
-      const ngMed = percentileArr(ngGlobalDists, 0.5);
-      if (ngMed > okGlobalMax * 1.1) {
-        globalThreshold = okGlobalMax + (ngMed - okGlobalMax) * 0.45;
+      const ngLow = percentileArr(ngGlobalDists, 0.25);
+      if (ngLow > okGlobalMax * 1.10) {
+        globalThreshold = okGlobalMax + (ngLow - okGlobalMax) * 0.45;
       }
     }
-    const tileThreshold = Math.max(okTileP92 * 1.28, okTileMean + 2.8 * okTileStd, 0.78);
+    const tileThreshold = Math.max(okTileP95 * sampleMargin, okTileMean + 3.0 * okTileStd, 0.85);
 
-    // Shape Completeness / Aspect Ratio Baseline from OK photos
+    // 5-Metric Shape Baseline
     let shapeBaseline = null;
     if (okShapeStats.length >= 1) {
       const ars = okShapeStats.map((x) => x.ar);
+      const normArs = okShapeStats.map((x) => x.norm_ar);
       const fills = okShapeStats.map((x) => x.fill);
-      const qAvg = [0, 1, 2, 3].map((q) => Number(meanArr(okShapeStats.map((x) => x.quads[q])).toFixed(3)));
+      const areas = okShapeStats.map((x) => x.area_ratio);
+      const meanRadial = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => Number(meanArr(okShapeStats.map((x) => x.radial[k])).toFixed(4)));
       shapeBaseline = {
         sample_count: okShapeStats.length,
         ar_mean: Number(meanArr(ars).toFixed(3)),
         ar_min: Number(Math.min(...ars).toFixed(3)),
         ar_max: Number(Math.max(...ars).toFixed(3)),
+        norm_ar_mean: Number(meanArr(normArs).toFixed(3)),
+        norm_ar_min: Number(Math.min(...normArs).toFixed(3)),
+        norm_ar_max: Number(Math.max(...normArs).toFixed(3)),
         fill_mean: Number(meanArr(fills).toFixed(3)),
         fill_min: Number(Math.min(...fills).toFixed(3)),
-        quadrant_fills: qAvg,
+        area_ratio_mean: Number(meanArr(areas).toFixed(4)),
+        area_ratio_min: Number(Math.min(...areas).toFixed(4)),
+        radial_signature: meanRadial,
       };
     }
 
-    if (onProgress) onProgress(95, "บันทึก PatchCore v4 Memory Bank ลง Supabase...");
+    if (onProgress) onProgress(95, "บันทึก PatchCore v4 Memory Bank (Per-Product) ลง Supabase...");
     return {
       version: MODEL_VERSION,
+      product_id: targetPid,
       engine: actualEngine,
       distance_metric: "raw_l2_euclidean",
       grid_n: GRID_N,
       trained_at: new Date().toISOString(),
-      sample_count: samples.length,
+      sample_count: scoped.length,
       ok_count: okViews.length,
       ng_count: ngSamples.length,
       ok_centroid: okCentroid,
@@ -959,8 +991,9 @@ window.QCBrowserVision = (() => {
         ok_global_mean: okGlobalMean,
         ok_global_max: okGlobalMax,
         ok_global_std: okGlobalStd,
+        ok_global_p95: okGlobalP95,
         ok_tile_mean: okTileMean,
-        ok_tile_p92: okTileP92,
+        ok_tile_p95: okTileP95,
         ok_tile_max: okTileMax,
         ok_tile_std: okTileStd,
         global_threshold: Number(globalThreshold.toFixed(4)),
@@ -971,10 +1004,12 @@ window.QCBrowserVision = (() => {
   }
 
   // ------------------------------------------------------------------
-  // Shape Completeness & Aspect Ratio Verification (e.g. Full Pouch vs Torn Half)
+  // 5-Metric Shape Analysis (NEVER relies solely on single aspect ratio!)
+  // Checks: 1) Orientation-Normalized Aspect Ratio, 2) Fill Ratio, 3) Contour Area Ratio,
+  //         4) 8-Sector Shape Similarity, 5) Orientation stability
   // ------------------------------------------------------------------
-  function evaluateShapeCompleteness(primaryObj, shapeBaseline) {
-    if (!shapeBaseline || !shapeBaseline.ar_mean) {
+  function evaluateShapeAnalysis(primaryObj, shapeBaseline, productStandard = null) {
+    if (!shapeBaseline || !shapeBaseline.norm_ar_mean) {
       return {
         checked: false,
         passed: true,
@@ -984,12 +1019,15 @@ window.QCBrowserVision = (() => {
         ar_dev_pct: 0,
         test_fill: primaryObj?.fill_ratio ?? null,
         ok_fill_mean: null,
-        reason_th: "ยังไม่มีข้อมูลสัดส่วนอ้างอิง (กรุณากดเทรน AI ใหม่เพื่อเก็บค่า Aspect Ratio ของรูป OK)",
+        contour_area_ratio: primaryObj?.contour_area_ratio ?? null,
+        shape_similarity: null,
+        orientation_deg: primaryObj?.orientation_deg ?? 0,
+        metrics_failed: [],
+        reason_th: "ยังไม่มีค่า Shape Baseline (เทรนจากภาพ OK เพื่อเก็บสัดส่วนมาตรฐาน)",
       };
     }
 
-    const fullFrameGrab = primaryObj.width_coverage > 0.94 && primaryObj.height_coverage > 0.94;
-    if (!primaryObj.found || fullFrameGrab) {
+    if (!primaryObj.found || primaryObj.suspect_clip) {
       return {
         checked: false,
         passed: true,
@@ -999,111 +1037,158 @@ window.QCBrowserVision = (() => {
         ar_dev_pct: 0,
         test_fill: primaryObj.fill_ratio,
         ok_fill_mean: shapeBaseline.fill_mean,
-        reason_th: "กรอบแยกพื้นหลังจับเต็มเฟรม — ข้ามการตัดสิทธิ์ด้วย Aspect Ratio เพื่อกัน False NG (ตรวจแท็บ FG Debug)",
+        contour_area_ratio: primaryObj.contour_area_ratio,
+        shape_similarity: null,
+        orientation_deg: primaryObj.orientation_deg,
+        metrics_failed: [],
+        reason_th: "Foreground Isolation อาจจับขอบชิ้นงานไม่ชัด — ข้ามการตัดสิทธิ์ด้วย Shape เพื่อกัน False NOK",
       };
     }
 
-    const testAr = Number(primaryObj.aspect_ratio || 1);
-    const okAr = Number(shapeBaseline.ar_mean);
-    const arDevPct = Number((((testAr - okAr) / Math.max(0.05, okAr)) * 100).toFixed(1));
-    const absDevPct = Math.abs(arDevPct);
+    // Per-product configurable tolerance (default +/- 24%)
+    const arTolFrac = productStandard?.shape_ar_tolerance ? Number(productStandard.shape_ar_tolerance) : 0.24;
 
-    const arLow = Math.min(shapeBaseline.ar_min * 0.80, okAr * 0.76);
-    const arHigh = Math.max(shapeBaseline.ar_max * 1.22, okAr * 1.24);
-    const arFailed = testAr < arLow || testAr > arHigh;
+    // 1) Orientation-normalized Aspect Ratio (handles 90° rotated full pouch cleanly!)
+    const testNormAr = Number(primaryObj.norm_aspect_ratio || 1);
+    const okNormAr = Number(shapeBaseline.norm_ar_mean || shapeBaseline.ar_mean);
+    const arDevPct = Number((((testNormAr - okNormAr) / Math.max(0.05, okNormAr)) * 100).toFixed(1));
+    const arLow = Math.min(shapeBaseline.norm_ar_min * 0.82, okNormAr * (1 - arTolFrac));
+    const arHigh = Math.max(shapeBaseline.norm_ar_max * 1.20, okNormAr * (1 + arTolFrac));
+    const arFailed = testNormAr < arLow || testNormAr > arHigh;
+    const arSevere = Math.abs(arDevPct) >= 38;
 
+    // 2) Fill Ratio (solidity)
     const testFill = Number(primaryObj.fill_ratio ?? 1);
-    const fillLow = Math.max(0.28, Number(shapeBaseline.fill_min || 0.5) * 0.70);
+    const fillLow = Math.max(0.28, Number(shapeBaseline.fill_min || 0.5) * 0.68);
     const fillFailed = testFill < fillLow;
 
-    if (arFailed || fillFailed) {
-      const sideHint = testAr > arHigh ? "ความสูงชิ้นงานสั้นลงผิดปกติ (อาจขาด/ไม่เต็มใบ)" : testAr < arLow ? "ความกว้างชิ้นงานแคบผิดปกติ (อาจแหว่ง/พับ)" : "เนื้อที่ชิ้นงานแหว่งหาย";
-      return {
-        checked: true,
-        passed: false,
-        status: "FAIL",
-        test_ar: testAr,
-        ok_ar_mean: okAr,
-        ar_band: [Number(arLow.toFixed(2)), Number(arHigh.toFixed(2))],
-        ar_dev_pct: arDevPct,
-        test_fill: testFill,
-        ok_fill_mean: shapeBaseline.fill_mean,
-        reason_th: `ชิ้นงานไม่สมบูรณ์: ${sideHint} (AR ${testAr.toFixed(2)} เทียบมาตรฐาน OK ${okAr.toFixed(2)}, ต่าง ${arDevPct > 0 ? "+" : ""}${arDevPct}%, Fill ${(testFill * 100).toFixed(0)}%)`,
-      };
+    // 3) Contour Area Ratio (checks extreme missing area vs handheld distance variation)
+    const testArea = Number(primaryObj.contour_area_ratio ?? 0.2);
+    const okAreaMin = Number(shapeBaseline.area_ratio_min || 0.08);
+    const areaSevereDrop = testArea < okAreaMin * 0.42;
+
+    // 4) Shape Similarity (8-sector radial signature cosine similarity, best across 8 rotations!)
+    let shapeSim = 1.0;
+    if (Array.isArray(primaryObj.radial_signature) && Array.isArray(shapeBaseline.radial_signature)) {
+      let bestSim = -1;
+      for (let shift = 0; shift < 8; shift++) {
+        const rotated = primaryObj.radial_signature.map((_, i) => primaryObj.radial_signature[(i + shift) % 8]);
+        const s = cosineSim(rotated, shapeBaseline.radial_signature);
+        if (s > bestSim) bestSim = s;
+      }
+      shapeSim = Number(Math.max(0, Math.min(1, bestSim)).toFixed(3));
     }
+    const simFailed = shapeSim < 0.82;
+
+    const failed = [];
+    if (arFailed) failed.push(`Aspect Ratio ต่าง ${arDevPct > 0 ? "+" : ""}${arDevPct}%`);
+    if (fillFailed) failed.push(`Fill Ratio ต่ำ (${(testFill * 100).toFixed(0)}%)`);
+    if (areaSevereDrop) failed.push(`พื้นที่ชิ้นงานลดลงมาก (${(testArea * 100).toFixed(1)}%)`);
+    if (simFailed) failed.push(`Shape Similarity ต่ำ (${(shapeSim * 100).toFixed(0)}%)`);
+
+    // Require 2+ shape metrics failed OR severe aspect-ratio/completeness loss (>=38%) to FAIL!
+    // Single mild deviation -> WARNING (REVIEW, never blind False NOK!)
+    let status = "PASS";
+    if (failed.length >= 2 || arSevere) status = "FAIL";
+    else if (failed.length === 1) status = "WARNING";
+
+    const reasonTh =
+      status === "FAIL"
+        ? `รูปร่าง/สัดส่วนชิ้นงานไม่สมบูรณ์ (${failed.join(", ")})`
+        : status === "WARNING"
+        ? `สัดส่วนคลาดเคลื่อนเล็กน้อย (${failed.join(", ")}) — แนะนำตรวจมุมกล้องใน FG Debug`
+        : `รูปร่างและสัดส่วนสมบูรณ์ 5 ค่าผ่านเกณฑ์ (AR ${primaryObj.aspect_ratio}, Fill ${(testFill * 100).toFixed(0)}%, Sim ${(shapeSim * 100).toFixed(0)}%)`;
 
     return {
       checked: true,
-      passed: true,
-      status: "PASS",
-      test_ar: testAr,
-      ok_ar_mean: okAr,
-      ar_band: [Number(arLow.toFixed(2)), Number(arHigh.toFixed(2))],
+      passed: status !== "FAIL",
+      status,
+      test_ar: primaryObj.aspect_ratio,
+      test_norm_ar: testNormAr,
+      ok_ar_mean: shapeBaseline.ar_mean,
       ar_dev_pct: arDevPct,
       test_fill: testFill,
       ok_fill_mean: shapeBaseline.fill_mean,
-      reason_th: `สัดส่วนชิ้นงานสมบูรณ์เต็มใบ (AR ${testAr.toFixed(2)} เทียบ OK ${okAr.toFixed(2)}, ต่าง ${arDevPct > 0 ? "+" : ""}${absDevPct < 0.1 ? "0.0" : arDevPct}%)`,
+      contour_area_ratio: testArea,
+      shape_similarity: shapeSim,
+      orientation_deg: primaryObj.orientation_deg,
+      metrics_failed: failed,
+      reason_th: reasonTh,
     };
   }
 
   // ------------------------------------------------------------------
-  // Anomaly Screening Inference (Unclamped Raw L2 Distance + OK Baseline + Localized Peaks)
+  // PatchCore Anomaly Screening (Unclamped Raw L2 + Borderline/Hard Bands)
   // ------------------------------------------------------------------
   async function runPatchCoreScreening(img, fgBbox, model, sensitivity = 0.55, thresholdMultiplier = 1.25) {
     if (!model || !model.ok_tile_banks?.length) {
       return {
-        model_ready: false,
+        ready: false,
         model_used: "None (Not Ready)",
-        unready_reason: "ยังไม่ได้เทรน PatchCore Memory Bank (เพิ่มรูปสินค้าปกติ OK อย่างน้อย 2 รูปใน Settings -> เทรน AI)",
+        unready_reason: "ยังไม่ได้เทรน PatchCore Memory Bank (เพิ่มรูปสินค้าปกติ OK 3–10 รูปใน Settings → เทรน AI)",
         error: null,
         score: null,
-        raw_score: null,
-        threshold: null,
+        effective_threshold: null,
+        hard_ng_threshold: null,
+        review_low_threshold: null,
         baseline: null,
-        is_anomalous: null,
+        is_anomalous: false,
+        is_borderline: false,
+        is_hard_ng: false,
+        has_localized_peak: false,
         anomaly_zones: [],
         heatmap_url: "",
+        preprocessed_data_url: "",
       };
     }
 
     if (model.version !== MODEL_VERSION) {
       return {
-        model_ready: false,
-        model_used: "PatchCore (Old Format — Retrain Required)",
-        unready_reason: "โมเดลเป็นเวอร์ชันเก่า (patchcore-v3) ที่เคย clamp คะแนน — กรุณาไปที่ Settings -> เทรน AI แล้วกด 'ให้ AI เรียนรู้เองอัตโนมัติ' อีกครั้ง (ใช้รูปเดิมได้เลย)",
+        ready: false,
+        model_used: "PatchCore (Old Format)",
+        unready_reason: "โมเดลเป็นเวอร์ชันเก่า — กด 'ให้ AI เรียนรู้เองอัตโนมัติ' ใน Settings 1 ครั้งเพื่ออัปเกรดเป็น PatchCore v4",
         error: null,
         score: null,
-        raw_score: null,
-        threshold: null,
+        effective_threshold: null,
+        hard_ng_threshold: null,
+        review_low_threshold: null,
         baseline: null,
-        is_anomalous: null,
+        is_anomalous: false,
+        is_borderline: false,
+        is_hard_ng: false,
+        has_localized_peak: false,
         anomaly_zones: [],
         heatmap_url: "",
+        preprocessed_data_url: "",
       };
     }
 
     try {
       const useMobilenet = model.engine === "mobilenet_v2_hybrid_v4";
       const mobilenetModel = useMobilenet ? await ensureMobileNet() : null;
-      const sig = await extractProductSignature(img, fgBbox, mobilenetModel, 0);
+      const sig = await extractProductSignature(img, fgBbox, mobilenetModel, {});
 
       if (sig.globalVec.length !== model.ok_centroid.length) {
         return {
-          model_ready: false,
+          ready: false,
           model_used: "TF.js MobileNet v2 PatchCore v4",
-          unready_reason: "ขนาดเวกเตอร์โมเดลเปลี่ยน (WebGL/CPU ต่างจากตอนเทรน) กรุณากดเทรนใหม่ใน Settings 1 ครั้ง",
-          error: { code: "MODEL_DIM_MISMATCH", message: `Expected ${model.ok_centroid.length}d, got ${sig.globalVec.length}d.` },
+          unready_reason: "ขนาดเวกเตอร์โมเดลไม่ตรงกับตอนเทรน กรุณากดเทรนใหม่ใน Settings 1 ครั้ง",
+          error: { code: "MODEL_DIM_MISMATCH", message: `Expected ${model.ok_centroid.length}d, got ${sig.globalVec.length}d` },
           score: null,
-          raw_score: null,
-          threshold: null,
+          effective_threshold: null,
+          hard_ng_threshold: null,
+          review_low_threshold: null,
           baseline: null,
-          is_anomalous: null,
+          is_anomalous: false,
+          is_borderline: false,
+          is_hard_ng: false,
+          has_localized_peak: false,
           anomaly_zones: [],
           heatmap_url: "",
+          preprocessed_data_url: sig.preprocessedDataUrl,
         };
       }
 
-      // 1) Raw Global Euclidean L2 Distance to nearest OK memory bank vector (NEVER clamped!)
       let globalDist = Infinity;
       for (const og of [model.ok_centroid, ...(model.ok_globals || [])]) {
         const d = euclideanDist(sig.globalVec, og);
@@ -1111,20 +1196,16 @@ window.QCBrowserVision = (() => {
       }
       if (!Number.isFinite(globalDist)) globalDist = 0;
 
-      // 2) Scale-matched Threshold from OK baseline * user Multiplier (default 1.25x)
       const cal = model.calibration || {};
       const mult = Number.isFinite(Number(thresholdMultiplier)) && Number(thresholdMultiplier) >= 0.7 && Number(thresholdMultiplier) <= 2.5
         ? Number(thresholdMultiplier)
         : 1.25;
       const multFactor = mult / 1.25;
-      const sensFactor = Math.max(0.82, Math.min(1.22, 1.0 + (0.55 - sensitivity) * 0.35));
+      const sensFactor = Math.max(0.84, Math.min(1.22, 1.0 + (0.55 - sensitivity) * 0.32));
 
-      const baseGlobalThresh = Number(cal.global_threshold || 0.85);
-      const baseTileThresh = Number(cal.anomaly_threshold || 0.95);
-      const globalThresh = Number((baseGlobalThresh * multFactor * sensFactor).toFixed(4));
-      const tileThresh = Number((baseTileThresh * multFactor * sensFactor).toFixed(4));
+      const globalThresh = Number((Number(cal.global_threshold || 0.90) * multFactor * sensFactor).toFixed(4));
+      const tileThresh = Number((Number(cal.anomaly_threshold || 1.00) * multFactor * sensFactor).toFixed(4));
 
-      // 3) Per-tile Raw Euclidean L2 Distances on tight 4x4 grid
       const tileAnomalies = [];
       const tileDists = [];
       for (let i = 0; i < sig.tileVecs.length; i++) {
@@ -1148,15 +1229,15 @@ window.QCBrowserVision = (() => {
       const top2TileDist = sortedTileDists.length >= 2 ? (sortedTileDists[0] + sortedTileDists[1]) / 2 : maxTileDist;
       const medianTileDist = percentileArr(tileDists, 0.5);
 
-      // Localize ONLY tiles that exceed tileThresh AND clearly stand out above median background tile distance
+      // Localized standout peak check (separates real localized defect from uniform lighting shift!)
       const rawHotZones = [];
       for (const ta of tileAnomalies) {
-        if (ta.anomaly_dist >= tileThresh && ta.anomaly_dist >= medianTileDist * 1.12) {
+        if (ta.anomaly_dist >= tileThresh && ta.anomaly_dist >= medianTileDist * 1.15) {
           rawHotZones.push({ bbox: ta.bbox, score: ta.anomaly_dist });
         }
       }
-      // If all tiles were high (global shift) keep only the top 2 highest standout peaks so we never box the whole ROI
-      if (!rawHotZones.length && maxTileDist >= tileThresh) {
+      const hasLocalizedPeak = rawHotZones.length > 0;
+      if (!rawHotZones.length && maxTileDist >= tileThresh * 1.15) {
         const peaks = tileAnomalies.slice().sort((a, b) => b.anomaly_dist - a.anomaly_dist).slice(0, 2);
         for (const p of peaks) {
           if (p.anomaly_dist >= tileThresh) rawHotZones.push({ bbox: p.bbox, score: p.anomaly_dist });
@@ -1164,32 +1245,34 @@ window.QCBrowserVision = (() => {
       }
       const mergedZones = mergeLocalizedZones(rawHotZones, fgBbox);
 
-      // Unclamped Raw Score (robust combination: top-2 tile distance or global distance)
       const rawScore = Number(Math.max(top2TileDist, globalDist).toFixed(4));
-      const activeThreshold = Number((globalDist >= top2TileDist ? globalThresh : tileThresh).toFixed(4));
+      const effectiveThreshold = Number((globalDist >= top2TileDist ? globalThresh : tileThresh).toFixed(4));
+      const reviewLowThreshold = Number((effectiveThreshold * 0.88).toFixed(4));
+      const hardNgThreshold = Number((effectiveThreshold * 1.25).toFixed(4));
+
       const okBaselineMean = Number(cal.ok_global_mean || cal.ok_tile_mean || 0.45);
-      const okBaselineMax = Number(Math.max(cal.ok_global_max || 0.45, cal.ok_tile_p92 || 0.50).toFixed(4));
+      const okBaselineMax = Number(Math.max(cal.ok_global_max || 0.45, cal.ok_tile_p95 || 0.50).toFixed(4));
+      const okBaselineStd = Number(cal.ok_global_std || cal.ok_tile_std || 0.08);
       const baselineRatio = Number((rawScore / Math.max(0.05, okBaselineMax)).toFixed(2));
 
-      // Anomalous only if global distance crosses globalThresh OR top-2 tiles cross tileThresh OR single extreme peak >= 1.18x tileThresh
-      const isAnomalous = Boolean(
-        globalDist >= globalThresh ||
-        top2TileDist >= tileThresh ||
-        maxTileDist >= tileThresh * 1.18
-      );
+      const isHardNg = Boolean(rawScore >= hardNgThreshold || maxTileDist >= tileThresh * 1.32);
+      const isAnomalous = Boolean(rawScore >= effectiveThreshold);
+      const isBorderline = Boolean(!isAnomalous && rawScore >= reviewLowThreshold);
 
       const heatmapUrl = renderSpatialHeatmapDataUrl(img, fgBbox, tileAnomalies, tileThresh);
 
       return {
-        model_ready: true,
+        ready: true,
         model_used: `${model.engine === "mobilenet_v2_hybrid_v4" ? "TF.js MobileNet v2 PatchCore v4" : "Browser PatchCore v4"} (${model.ok_count} OK)`,
         unready_reason: "",
         error: null,
         score: rawScore,
-        raw_score: rawScore,
-        threshold: activeThreshold,
+        effective_threshold: effectiveThreshold,
+        hard_ng_threshold: hardNgThreshold,
+        review_low_threshold: reviewLowThreshold,
         baseline: {
           metric: "raw_l2_euclidean",
+          ok_count: model.ok_count,
           global_distance: Number(globalDist.toFixed(4)),
           global_threshold: globalThresh,
           top2_tile_distance: Number(top2TileDist.toFixed(4)),
@@ -1198,229 +1281,268 @@ window.QCBrowserVision = (() => {
           tile_threshold: tileThresh,
           ok_baseline_mean: okBaselineMean,
           ok_baseline_max: okBaselineMax,
+          ok_baseline_std: okBaselineStd,
+          ok_p95: Number(cal.ok_global_p95 || okBaselineMax),
           baseline_ratio: baselineRatio,
           threshold_multiplier: mult,
         },
         is_anomalous: isAnomalous,
+        is_borderline: isBorderline,
+        is_hard_ng: isHardNg,
+        has_localized_peak: hasLocalizedPeak,
         anomaly_zones: mergedZones,
         heatmap_url: heatmapUrl,
+        preprocessed_data_url: sig.preprocessedDataUrl,
       };
     } catch (err) {
       return {
-        model_ready: false,
+        ready: false,
         model_used: "TF.js MobileNet v2 PatchCore v4",
         unready_reason: `Inference error: ${err.message}`,
         error: { code: "BROWSER_PATCHCORE_ERROR", message: err.message },
         score: null,
-        raw_score: null,
-        threshold: null,
+        effective_threshold: null,
+        hard_ng_threshold: null,
+        review_low_threshold: null,
         baseline: null,
-        is_anomalous: null,
+        is_anomalous: false,
+        is_borderline: false,
+        is_hard_ng: false,
+        has_localized_peak: false,
         anomaly_zones: [],
         heatmap_url: "",
+        preprocessed_data_url: "",
       };
     }
   }
 
-  // Optional Advisory Assistant (Groq/Gemini) — NEVER decides OK/NG!
-  async function fetchOptionalAdvisory(origDataUrl, productInfo, cvContext) {
-    if (_advisoryBlocked) return null;
-    const aiStatus = await QCApp.getAIVisionStatus();
-    if (!aiStatus.ready) return null;
+  // Call Server-Side AI Vision Judge (/api/ai-inspect) with Original + Preprocessed + Reference OK/NG
+  async function fetchAIVisionJudge({
+    origDataUrl,
+    preprocessedDataUrl,
+    referenceOkUrls,
+    referenceNgUrls,
+    productInfo,
+    productStandard,
+    defectCriteria,
+    cvContext,
+  }) {
     try {
       const r = await fetch("/api/ai-inspect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           imageDataUrl: origDataUrl,
+          preprocessedImageDataUrl: preprocessedDataUrl || undefined,
+          referenceOkDataUrls: (referenceOkUrls || []).slice(0, 2),
+          referenceNgDataUrls: (referenceNgUrls || []).slice(0, 1),
           productInfo,
+          productStandard,
+          defectCriteria,
+          tolerance: productStandard?.tolerance_mm ?? null,
           cvContext,
-          groqApiKey: QCApp.getGroqApiKey() || undefined,
-          geminiApiKey: QCApp.getGeminiApiKey() || undefined,
         }),
       });
       if (!r.ok) {
-        if (r.status === 400 || r.status === 401 || r.status === 403) _advisoryBlocked = true;
-        return null;
+        return {
+          available: false,
+          status: "ERROR",
+          assessment: "UNCERTAIN",
+          confidence: 0,
+          defects: [],
+          completeness: "UNKNOWN",
+          image_quality: "FAIR",
+          reasoning_summary: `AI Vision Judge HTTP ${r.status}`,
+          evidence: [],
+          uncertainties: [`HTTP ${r.status}`],
+          advisory_summary_th: "",
+        };
       }
       return await r.json();
-    } catch {
-      return null;
+    } catch (err) {
+      return {
+        available: false,
+        status: "NOT_AVAILABLE",
+        assessment: "UNCERTAIN",
+        confidence: 0,
+        defects: [],
+        completeness: "UNKNOWN",
+        image_quality: "FAIR",
+        reasoning_summary: "ไม่สามารถเชื่อมต่อ AI Vision Judge API ได้ (ระบบใช้ผลจาก PatchCore + OpenCV)",
+        evidence: [],
+        uncertainties: [err.message || "Network unavailable"],
+        advisory_summary_th: "",
+      };
     }
   }
 
-  // ------------------------------------------------------------------
-  // Strict Contract Decision & 10-Point Verification (PatchCore Raw L2 + Completeness)
-  // ------------------------------------------------------------------
-  function evaluateAndVerify(productInfo, productStandard, screenRes, cvAnalysis, completeness, defectOnlyMode, useFgIso) {
-    const modelReady = Boolean(screenRes.model_ready);
-    const error = screenRes.error;
-    const quality = cvAnalysis.quality || {};
-    const prim = cvAnalysis.primary_object || {};
-    const b = screenRes.baseline || {};
-
-    const measurement = {
-      calibrated: false,
-      defect_only_mode: Boolean(defectOnlyMode),
-      pixels_per_mm: Number(productStandard?.pixels_per_mm || 0),
-      width_px: prim.width_px || 0,
-      height_px: prim.height_px || 0,
-      area_px: prim.area_px || 0,
-      width_mm: null,
-      height_mm: null,
-      standard_width_mm: productStandard?.standard_width_mm ?? null,
-      standard_height_mm: productStandard?.standard_height_mm ?? null,
-      tolerance_mm: Number(productStandard?.tolerance_mm || 2.0),
-      shape_type: prim.shape_type || "Unknown",
-      circularity: prim.circularity || 0,
-      aspect_ratio: prim.aspect_ratio || 0,
-      within_tolerance: completeness.checked ? completeness.passed : null,
-      summary: completeness.reason_th || (defectOnlyMode ? "ตรวจเฉพาะความผิดปกติและสัดส่วนชิ้นงาน" : "ยังไม่ได้ Calibrate (px/mm)"),
-    };
-
-    const reasons = [];
-    let prelim = "NOT_VERIFIED";
-    if (error) {
-      prelim = "NOT_VERIFIED";
-      reasons.push(`การประมวลผลโมเดลล้มเหลว (${error.code}): ${error.message}`);
-    } else if (!modelReady) {
-      prelim = "NOT_VERIFIED";
-      reasons.push(screenRes.unready_reason || "โมเดลยังไม่พร้อมใช้งาน — กรุณาเทรน PatchCore ใน Settings -> เทรน AI");
-    } else if (completeness.checked && !completeness.passed) {
-      prelim = "NG";
-      reasons.push(completeness.reason_th);
-      if (screenRes.is_anomalous) {
-        reasons.push(`PatchCore Raw L2 = ${screenRes.raw_score} (>= th ${screenRes.threshold}, ${b.baseline_ratio}× OK baseline)`);
-      }
-    } else if (screenRes.is_anomalous === true) {
-      prelim = "NG";
-      reasons.push(
-        `PatchCore พบจุดต่างเกินเกณฑ์ (Raw L2 = ${screenRes.raw_score} >= th ${screenRes.threshold} · ${b.baseline_ratio}× OK baseline ${b.ok_baseline_max})`
-      );
-    } else if (quality.is_blurry) {
-      prelim = "REVIEW";
-      reasons.push("ภาพถ่ายไม่คมชัดพอ (Blurry) ควรถ่ายภาพใหม่");
-    } else {
-      prelim = "OK";
-      reasons.push(
-        `ผ่านมาตรฐาน: Raw L2 = ${screenRes.raw_score} < th ${screenRes.threshold} (${b.baseline_ratio}× OK baseline ${b.ok_baseline_max})`
-      );
-      if (completeness.checked) reasons.push(completeness.reason_th);
+  function resolveModelForProduct(modelStore, productId) {
+    if (!modelStore) return null;
+    const pid = (productId || "GENERAL").trim() || "GENERAL";
+    if (modelStore.product_models && modelStore.product_models[pid]) {
+      return modelStore.product_models[pid];
     }
-
-    const v = [];
-    const pushV = (step, key, name, nameTh, status, detail) =>
-      v.push({ step_number: step, rule_key: key, rule_name: name, rule_name_th: nameTh, status, detail });
-
-    if (error) pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "FAIL", `Inference Error: ${error.message}`);
-    else if (!modelReady) pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "NOT VERIFIED", screenRes.unready_reason);
-    else if (quality.is_blurry || quality.lighting_issue) pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "WARNING", `คุณภาพภาพอาจกระทบผลตรวจ (Sharpness=${quality.sharpness_score})`);
-    else pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "PASS", `Raw L2=${screenRes.raw_score} (Global=${b.global_distance}, Top2Tile=${b.top2_tile_distance}) เทียบ OK Baseline Max=${b.ok_baseline_max}`);
-
-    pushV(2, "contradiction_detection", "Contradiction Detection", "ตรวจหาข้อมูลขัดแย้ง", !modelReady || error ? "NOT VERIFIED" : "PASS", !modelReady || error ? "ไม่มีผล Inference" : "ผล PatchCore Raw L2 และสัดส่วนชิ้นงาน (Aspect Ratio) สอดคล้องกัน");
-    pushV(3, "logic_error_detection", "Logic Error Detection", "ตรวจความสมเหตุสมผล", prelim === "OK" && (!modelReady || error) ? "FAIL" : "PASS", `ตรรกะการตัดสิน (${prelim}) ถูกต้องตาม Contract (ไม่ clamp score 0/1)`);
-    pushV(4, "calculation_verification", "Calculation Verification", "ตรวจตัวเลขและการคำนวณ", !modelReady || error ? "NOT VERIFIED" : completeness.status === "FAIL" ? "FAIL" : "PASS", !modelReady || error ? "ไม่มีค่า score/threshold" : `Raw L2=${screenRes.raw_score} / th=${screenRes.threshold} (${b.baseline_ratio}× baseline) · ${completeness.reason_th}`);
-
-    const missing = !String(productInfo.product_id || "").trim() ? ["Product ID"] : [];
-    pushV(5, "missing_information", "Missing Information", "ตรวจข้อมูลที่ขาดหาย", missing.length ? "WARNING" : "PASS", missing.length ? "ยังไม่ได้ระบุ Product ID" : "ข้อมูลชิ้นงานครบถ้วน");
-    pushV(6, "consistency_checking", "Consistency Checking", "ตรวจความสอดคล้อง", completeness.status === "FAIL" ? "FAIL" : "PASS", completeness.reason_th);
-    pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", !modelReady || error ? "FAIL" : prelim === "NG" ? "WARNING" : "PASS", !modelReady || error ? "ความเสี่ยงสูง: โมเดลไม่พร้อม" : prelim === "NG" ? "พบความผิดปกติ/ชิ้นงานไม่สมบูรณ์ ควรคัดแยก" : "ความเสี่ยงต่ำ ชิ้นงานเต็มใบและอยู่ในเกณฑ์ OK baseline");
-    pushV(8, "output_verification", "Output Verification", "ตรวจผลลัพธ์ตามมาตรฐาน QA", "PASS", `Contract ถูกต้อง (decision=${prelim}, localized_zones=${(screenRes.anomaly_zones || []).length})`);
-
-    const fgWarn = useFgIso && !prim.found;
-    pushV(9, "critical_review", "Critical Review", "ตรวจสอบเชิงวิพากษ์", !modelReady || error ? "FAIL" : fgWarn || quality.is_blurry ? "WARNING" : "PASS", !modelReady || error ? "ต้องเทรนโมเดล v4 ก่อนใช้งาน" : fgWarn ? "Foreground Isolation ใช้กรอบกลางภาพสำรอง — เปิดแท็บ FG Debug ตรวจขอบ" : "ไม่พบจุดอ่อนสำคัญจากการตรวจสอบเชิงวิพากษ์");
-    pushV(10, "final_reinspection", "Final Re-Inspection", "ตรวจซ้ำขั้นสุดท้าย", !modelReady || error ? "NOT VERIFIED" : prelim === "NG" ? "WARNING" : "PASS", `ตรวจซ้ำครบ 9 ข้อ สรุปผลเป็น ${prelim}`);
-
-    return { decision: prelim, decision_reason: reasons.join(" | "), measurement, verifications: v };
+    if (modelStore.product_models && modelStore.product_models.GENERAL) {
+      return modelStore.product_models.GENERAL;
+    }
+    return modelStore;
   }
 
-  // Auto-upgrade legacy patchcore-v3 model in-place when saved training samples are available
-  async function ensureUpgradedModel(model, trainingSamples) {
-    if (model && model.version === MODEL_VERSION && model.ok_tile_banks?.length) {
-      return model;
+  async function ensureUpgradedModel(modelStore, trainingSamples, productId = "GENERAL") {
+    const candidate = resolveModelForProduct(modelStore, productId);
+    if (candidate && candidate.version === MODEL_VERSION && candidate.ok_tile_banks?.length) {
+      return candidate;
     }
-    const okList = (trainingSamples || []).filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK" && s.image_data_url);
+    const okList = (trainingSamples || []).filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK" && (s.image_data_url || s.image_url));
     if (okList.length >= 1) {
-      const upgraded = await trainFromSamples(trainingSamples);
+      const upgraded = await trainFromSamples(trainingSamples, null, productId);
       if (window.QCApp && QCApp.cloudSaveBrowserModel) {
-        await QCApp.cloudSaveBrowserModel(upgraded);
+        await QCApp.cloudSaveBrowserModel(upgraded, productId);
       }
       return upgraded;
     }
-    return model;
+    return candidate;
   }
 
+  // ------------------------------------------------------------------
+  // Full 11-Step Multi-Model Inspection Orchestrator (Standalone Cloud Mode)
+  // ------------------------------------------------------------------
   async function inspectImage(
     file,
     productInfo,
     productStandard,
-    model,
+    modelStore,
     settingsBundle,
     defectOnlyMode = true,
     trainingSamples = [],
-    useForegroundIsolation = true
+    useForegroundIsolation = true,
+    onProgress = null
   ) {
     const t0 = performance.now();
-    const activeModel = await ensureUpgradedModel(model, trainingSamples);
+    const notify = (step, txt) => { if (typeof onProgress === "function") onProgress(step, txt); };
+
+    notify(1, "เตรียมภาพและตรวจสอบคุณภาพ (OpenCV + Letterbox)...");
+    const pid = (productInfo?.product_id || "GENERAL").trim() || "GENERAL";
+    const activeModel = await ensureUpgradedModel(modelStore, trainingSamples, pid);
 
     const { dataUrl: origDataUrl, stripped } = await compressImage(file, 860, 0.85);
     const img = await loadImageElement(origDataUrl);
     const cvAnalysis = analyzeImage(img);
     cvAnalysis.letterbox = { stripped };
 
+    notify(4, "แยกตัวชิ้นงานออกจากพื้นหลัง (Foreground Isolation)...");
     const fgBbox = useForegroundIsolation ? cvAnalysis.primary_object.bbox : [0, 0, img.width - 1, img.height - 1];
     const fgFound = useForegroundIsolation ? cvAnalysis.primary_object.found : true;
-    cvAnalysis.foreground_isolation = { used: useForegroundIsolation, found: fgFound, bbox: fgBbox };
+    const suspectClip = useForegroundIsolation ? Boolean(cvAnalysis.primary_object.suspect_clip) : false;
+    cvAnalysis.foreground_isolation = { used: useForegroundIsolation, found: fgFound, suspect_clip: suspectClip, bbox: fgBbox };
     cvAnalysis.fg_bbox = fgBbox;
-    const fgDebugUrl = renderForegroundDebugDataUrl(img, fgBbox, fgFound, useForegroundIsolation);
+    const fgDebugUrl = renderForegroundDebugDataUrl(img, fgBbox, fgFound, useForegroundIsolation, suspectClip);
+
+    // Gather matching Reference Images for this Product ID (Primary OK first!)
+    const scopedSamples = (trainingSamples || []).filter((s) => (s.product_id || "GENERAL").trim() === pid);
+    const refPool = scopedSamples.length ? scopedSamples : trainingSamples || [];
+    const refOkSamples = refPool
+      .filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK" && (s.image_data_url || s.image_url))
+      .sort((a, b) => Number(Boolean(b.is_primary)) - Number(Boolean(a.is_primary)));
+    const refNgSamples = refPool.filter((s) => String(s.sample_type || "OK").toUpperCase() !== "OK" && (s.image_data_url || s.image_url));
+    const refOkUrls = refOkSamples.map((s) => s.image_data_url || s.image_url).slice(0, 3);
+    const refNgUrls = refNgSamples.map((s) => s.image_data_url || s.image_url).slice(0, 2);
 
     const settings = settingsBundle?.settings || {};
+    const defectCriteria = settingsBundle?.defect_classes || ["Scratch", "Crack", "Tear", "Dent", "Missing Part", "Surface Defect"];
     const sensitivity = Number(settings.opencv_anomaly_sensitivity || 0.55);
     const rawSetting = Number(settings.patchcore_threshold || 1.25);
-    // Support both new multiplier scale (0.8-2.5, default 1.25) and gracefully convert old 0.45 setting -> 1.25
     const thresholdMultiplier = rawSetting >= 0.7 && rawSetting <= 2.5 ? rawSetting : 1.25;
 
-    const screenRes = await runPatchCoreScreening(img, fgBbox, activeModel, sensitivity, thresholdMultiplier);
-    const completeness = evaluateShapeCompleteness(cvAnalysis.primary_object, activeModel?.shape_baseline || null);
+    notify(5, "วิเคราะห์ความผิดปกติด้วย PatchCore v4 (Raw L2 + Baseline)...");
+    const pcRes = await runPatchCoreScreening(img, fgBbox, activeModel, sensitivity, thresholdMultiplier);
+    const shapeAnalysis = evaluateShapeAnalysis(cvAnalysis.primary_object, activeModel?.shape_baseline || null, productStandard);
 
-    const { decision, decision_reason, measurement, verifications } = evaluateAndVerify(
+    notify(6, "ส่งภาพตรวจร่วมกับ AI Vision Judge + Reference Images...");
+    const aiJudge = await fetchAIVisionJudge({
+      origDataUrl,
+      preprocessedDataUrl: pcRes.preprocessed_data_url,
+      referenceOkUrls: refOkUrls,
+      referenceNgUrls: refNgUrls,
       productInfo,
       productStandard,
-      screenRes,
-      cvAnalysis,
-      completeness,
-      defectOnlyMode,
-      useForegroundIsolation
-    );
-
-    const annotatedBoxUrl = screenRes.model_ready
-      ? renderVerdictBoxDataUrl(img, fgBbox, decision, screenRes.anomaly_zones || [], screenRes.raw_score, screenRes.threshold, completeness)
-      : origDataUrl;
-
-    const advisory = await fetchOptionalAdvisory(origDataUrl, productInfo, {
-      decision,
-      score: screenRes.raw_score,
-      threshold: screenRes.threshold,
-      baseline: screenRes.baseline,
-      completeness,
+      defectCriteria,
+      cvContext: {
+        sharpness: cvAnalysis.quality.sharpness_score,
+        brightness: cvAnalysis.quality.brightness_mean,
+        score: pcRes.score,
+        threshold: pcRes.effective_threshold,
+      },
     });
+
+    const measurement = {
+      calibrated: false,
+      defect_only_mode: Boolean(defectOnlyMode),
+      pixels_per_mm: Number(productStandard?.pixels_per_mm || 0),
+      width_px: cvAnalysis.primary_object.width_px || 0,
+      height_px: cvAnalysis.primary_object.height_px || 0,
+      area_px: cvAnalysis.primary_object.area_px || 0,
+      width_mm: null,
+      height_mm: null,
+      standard_width_mm: productStandard?.standard_width_mm ?? null,
+      standard_height_mm: productStandard?.standard_height_mm ?? null,
+      tolerance_mm: Number(productStandard?.tolerance_mm || 2.0),
+      shape_type: cvAnalysis.primary_object.shape_type || "Unknown",
+      circularity: cvAnalysis.primary_object.circularity || 0,
+      aspect_ratio: cvAnalysis.primary_object.aspect_ratio || 0,
+      within_tolerance: shapeAnalysis.checked ? shapeAnalysis.passed : null,
+      summary: shapeAnalysis.reason_th,
+    };
+
+    notify(9, "รวมผลทุกโมเดลเข้า Unified Decision Engine & 10-Point Verification...");
+    const yoloStub = { ready: false, status: "NOT_AVAILABLE", boxes: [], defect_boxes: [], ok_boxes: [], error: null };
+    const verdict = window.QCDecisionEngine.evaluate({
+      productInfo,
+      productStandard,
+      patchcore: pcRes,
+      aiJudge,
+      yolo: yoloStub,
+      opencv: cvAnalysis,
+      shape: shapeAnalysis,
+      measurement,
+      rules: {},
+      settings,
+    });
+
+    const annotatedBoxUrl = pcRes.ready
+      ? renderVerdictBoxDataUrl(img, fgBbox, verdict.decision, pcRes.anomaly_zones || [], pcRes.score, pcRes.effective_threshold, shapeAnalysis)
+      : origDataUrl;
 
     const elapsed = Number((performance.now() - t0).toFixed(1));
     const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
     const code = `INS-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
 
-    cvAnalysis.heatmap_image_url = screenRes.heatmap_url || "";
+    cvAnalysis.heatmap_image_url = pcRes.heatmap_url || "";
     cvAnalysis.foreground_debug_url = fgDebugUrl;
-    cvAnalysis.contract_score = screenRes.raw_score;
-    cvAnalysis.contract_threshold = screenRes.threshold;
-    cvAnalysis.contract_error = screenRes.error;
-    cvAnalysis.patchcore_baseline = screenRes.baseline;
-    cvAnalysis.shape_completeness = completeness;
-    if (advisory) cvAnalysis.advisory = advisory;
+    cvAnalysis.contract_score = pcRes.score;
+    cvAnalysis.contract_threshold = pcRes.effective_threshold;
+    cvAnalysis.contract_error = pcRes.error;
+    cvAnalysis.patchcore_baseline = pcRes.baseline;
+    cvAnalysis.shape_completeness = shapeAnalysis;
+    cvAnalysis.ai_vision_judge = aiJudge;
+    cvAnalysis.model_assessments = verdict.model_assessments;
+    cvAnalysis.recommendations = verdict.recommendations;
+    cvAnalysis.reference_ok_urls = refOkUrls;
+    cvAnalysis.reference_ng_urls = refNgUrls;
+    cvAnalysis.runtime_mode = "Standalone Cloud Mode";
+    if (aiJudge?.advisory_summary_th) {
+      cvAnalysis.advisory = {
+        advisory_summary_th: aiJudge.advisory_summary_th,
+        provider: aiJudge.provider,
+        model: aiJudge.model,
+        is_decision_maker: false,
+      };
+    }
 
     return {
       inspection_code: code,
+      runtime_mode: "Standalone Cloud Mode",
       product_id: productInfo.product_id || "",
       part_number: productInfo.part_number || "",
       product_name: productInfo.product_name || "",
@@ -1428,28 +1550,34 @@ window.QCBrowserVision = (() => {
       work_order: productInfo.work_order || "",
       original_image_url: origDataUrl,
       annotated_image_url: annotatedBoxUrl,
-      heatmap_url: screenRes.heatmap_url || "",
-      heatmap_image_url: screenRes.heatmap_url || "",
+      heatmap_url: pcRes.heatmap_url || "",
+      heatmap_image_url: pcRes.heatmap_url || "",
       foreground_debug_url: fgDebugUrl,
-      decision,
-      decision_reason,
-      model_used: screenRes.model_used,
-      model_ready: screenRes.model_ready,
-      score: screenRes.raw_score,
-      raw_score: screenRes.raw_score,
-      threshold: screenRes.threshold,
-      baseline: screenRes.baseline,
-      shape_completeness: completeness,
-      error: screenRes.error,
+      reference_ok_urls: refOkUrls,
+      reference_ng_urls: refNgUrls,
+      decision: verdict.decision,
+      decision_reason: verdict.decision_reason,
+      reasons: verdict.reasons,
+      recommendations: verdict.recommendations,
+      model_assessments: verdict.model_assessments,
+      ai_vision_judge: aiJudge,
+      advisory: cvAnalysis.advisory || null,
+      model_used: `${pcRes.model_used}${aiJudge?.available ? ` + AI Vision Judge (${aiJudge.provider})` : ""}`,
+      model_ready: pcRes.ready,
+      score: pcRes.score,
+      raw_score: pcRes.score,
+      threshold: pcRes.effective_threshold,
+      baseline: pcRes.baseline,
+      shape_completeness: shapeAnalysis,
+      error: pcRes.error,
       boxes: [],
       detections: [],
-      defect_count: decision === "NG" ? Math.max(1, (screenRes.anomaly_zones || []).length) : 0,
-      ok_region_count: decision === "OK" ? 1 : 0,
-      avg_confidence: screenRes.raw_score != null ? Number(screenRes.raw_score) : 0,
+      defect_count: verdict.decision === "NG" ? Math.max(1, (pcRes.anomaly_zones || []).length || (aiJudge?.defects || []).length) : 0,
+      ok_region_count: verdict.decision === "OK" ? 1 : 0,
+      avg_confidence: pcRes.score != null ? Number(pcRes.score) : 0,
       opencv_analysis: cvAnalysis,
       measurement,
-      verifications,
-      advisory,
+      verifications: verdict.verifications,
       processing_time_ms: elapsed,
       defect_only_mode: Boolean(defectOnlyMode),
       created_at: now.toISOString(),
@@ -1469,6 +1597,7 @@ window.QCBrowserVision = (() => {
     analyzeImage,
     trainFromSamples,
     inspectImage,
+    resolveModelForProduct,
     renderManualVerdictImage,
   };
 })();

@@ -33,6 +33,7 @@ from backend.database import (
     utc_now_iso,
 )
 from backend.services import (
+    ai_vision_judge,
     decision_engine,
     draw_inspection_annotations,
     draw_verdict_frame,
@@ -85,6 +86,22 @@ def _fetch_product_standard(product_id: str) -> Optional[Dict[str, Any]]:
     row = conn.execute("SELECT * FROM products WHERE product_id = ?", (product_id.strip(),)).fetchone()
     conn.close()
     return dict(row) if row else None
+
+
+def _fetch_reference_samples(product_id: str) -> tuple[List[str], List[str]]:
+    """Return matching Reference OK and Reference NG local file paths for this Product ID (fallback GENERAL)."""
+    pid = product_id.strip() or "GENERAL"
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT image_path, sample_type FROM training_samples WHERE product_id = ? ORDER BY id DESC",
+        (pid,),
+    ).fetchall()
+    if not rows:
+        rows = conn.execute("SELECT image_path, sample_type FROM training_samples ORDER BY id DESC").fetchall()
+    conn.close()
+    ok_paths = [r["image_path"] for r in rows if str(r["sample_type"]).upper() == "OK" and Path(r["image_path"]).exists()]
+    ng_paths = [r["image_path"] for r in rows if str(r["sample_type"]).upper() != "OK" and Path(r["image_path"]).exists()]
+    return ok_paths[:3], ng_paths[:2]
 
 
 def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
@@ -184,6 +201,14 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
         "threshold": contract_threshold,
         "baseline": opencv_analysis.get("patchcore_baseline") if isinstance(opencv_analysis, dict) else None,
         "shape_completeness": opencv_analysis.get("shape_completeness") if isinstance(opencv_analysis, dict) else None,
+        "ai_vision_judge": opencv_analysis.get("ai_vision_judge") if isinstance(opencv_analysis, dict) else None,
+        "advisory": opencv_analysis.get("advisory") if isinstance(opencv_analysis, dict) else None,
+        "model_assessments": opencv_analysis.get("model_assessments") if isinstance(opencv_analysis, dict) else None,
+        "reasons": opencv_analysis.get("reasons") if isinstance(opencv_analysis, dict) else [],
+        "recommendations": opencv_analysis.get("recommendations") if isinstance(opencv_analysis, dict) else [],
+        "reference_ok_urls": opencv_analysis.get("reference_ok_urls") if isinstance(opencv_analysis, dict) else [],
+        "reference_ng_urls": opencv_analysis.get("reference_ng_urls") if isinstance(opencv_analysis, dict) else [],
+        "runtime_mode": "Full Python Backend Mode",
         "boxes": detections,
         "error": contract_error,
         "defect_count": record_row["defect_count"],
@@ -373,6 +398,7 @@ async def run_inspection(
     opencv_result["foreground_isolation"] = {
         "used": fg_iso_enabled,
         "found": bool(pc_res.get("foreground_isolated", False)),
+        "suspect_clip": bool(pc_res.get("suspect_clip", False)),
         "bbox": pc_res.get("foreground_bbox", []),
     }
 
@@ -440,13 +466,51 @@ async def run_inspection(
     opencv_result["contract_threshold"] = contract_threshold
     opencv_result["contract_error"] = inference_error
 
+    # STEP 3C: AI Vision Judge (Model B — Structured JSON with Original + Preprocessed Crop + Reference OK/NG)
+    ref_ok_paths, ref_ng_paths = _fetch_reference_samples(product_info["product_id"])
+    ref_ok_urls = [f"/training_data/{Path(p).name}" for p in ref_ok_paths]
+    ref_ng_urls = [f"/training_data/{Path(p).name}" for p in ref_ng_paths]
+
+    fg_bbox = pc_res.get("foreground_bbox") or [0, 0, image_bgr.shape[1] - 1, image_bgr.shape[0] - 1]
+    fx1, fy1, fx2, fy2 = [int(v) for v in fg_bbox]
+    prep_crop = image_bgr[max(0, fy1):max(1, fy2), max(0, fx1):max(1, fx2)]
+    try:
+        defect_criteria = json.loads(settings.get("defect_classes", "[]"))
+    except Exception:
+        defect_criteria = []
+
+    ai_judge_res = ai_vision_judge.judge(
+        original_bgr=image_bgr,
+        preprocessed_bgr=prep_crop if prep_crop.size > 0 else None,
+        reference_ok_paths=ref_ok_paths,
+        reference_ng_paths=ref_ng_paths,
+        product_info=product_info,
+        product_standard=product_standard,
+        defect_criteria=defect_criteria,
+        cv_context={
+            "sharpness": opencv_result.get("quality", {}).get("sharpness_score"),
+            "brightness": opencv_result.get("quality", {}).get("brightness_mean"),
+            "score": contract_score,
+            "threshold": contract_threshold,
+        },
+    )
+    if ai_judge_res.get("available"):
+        model_used_parts.append(f"AI Vision Judge ({ai_judge_res.get('provider')})")
+
     ai_result = {
         "model_ready": model_ready,
         "unready_reason": unready_reason,
         "error": inference_error,
         "yolo_ready": yolo_ready,
+        "yolo_error": yolo_res.get("error"),
         "patchcore_ready": pc_ready,
+        "patchcore_error": pc_res.get("error"),
         "patchcore_anomalous": pc_res.get("is_anomalous") if pc_ready else None,
+        "patchcore_borderline": bool(pc_res.get("is_borderline", False)) if pc_ready else False,
+        "patchcore_hard_ng": bool(pc_res.get("is_hard_ng", False)) if pc_ready else False,
+        "patchcore_has_peak": bool(pc_res.get("has_localized_peak", False)) if pc_ready else False,
+        "hard_ng_threshold": pc_res.get("hard_ng_threshold") if pc_ready else None,
+        "baseline": pc_res.get("baseline") if pc_ready else None,
         "score": contract_score,
         "threshold": contract_threshold,
         "model_used": " + ".join(model_used_parts) if model_used_parts else "None (Not Ready)",
@@ -454,7 +518,7 @@ async def run_inspection(
         "detections": real_boxes,
         "defect_count": len(defect_boxes),
         "ok_region_count": len(ok_boxes),
-        "avg_confidence": yolo_res.get("avg_confidence", 0.0) if yolo_ready else 0.0,
+        "avg_confidence": yolo_res.get("avg_confidence", 0.0) if yolo_ready else (float(contract_score) if contract_score is not None else 0.0),
     }
 
     # STEP 4: Metrology
@@ -466,8 +530,8 @@ async def run_inspection(
         default_tolerance_mm=float(settings.get("default_tolerance_mm", "2.0")),
     )
 
-    # STEP 5: Decision Engine + 10-Point Verification
-    decision, decision_reason, verifications = decision_engine.evaluate(
+    # STEP 5: Unified Decision Engine + 10-Point Verification
+    decision, decision_reason, verifications, verdict_extra = decision_engine.evaluate(
         product_info=product_info,
         product_standard=product_standard,
         ai_result=ai_result,
@@ -475,7 +539,23 @@ async def run_inspection(
         measurement_result=measurement_result,
         rules=rules,
         settings=settings,
+        ai_judge=ai_judge_res,
+        shape_analysis=pc_res.get("shape_completeness"),
     )
+
+    opencv_result["ai_vision_judge"] = ai_judge_res
+    opencv_result["model_assessments"] = verdict_extra["model_assessments"]
+    opencv_result["reasons"] = verdict_extra["reasons"]
+    opencv_result["recommendations"] = verdict_extra["recommendations"]
+    opencv_result["reference_ok_urls"] = ref_ok_urls
+    opencv_result["reference_ng_urls"] = ref_ng_urls
+    if ai_judge_res.get("advisory_summary_th"):
+        opencv_result["advisory"] = {
+            "advisory_summary_th": ai_judge_res["advisory_summary_th"],
+            "provider": ai_judge_res.get("provider", ""),
+            "model": ai_judge_res.get("model", ""),
+            "is_decision_maker": False,
+        }
 
     # Render real YOLO boxes when present; otherwise if PatchCore ran, render a clean OK / NOK verdict frame
     # around the foreground object (keeping JSON `boxes: []` strictly free of fabricated defect classes)

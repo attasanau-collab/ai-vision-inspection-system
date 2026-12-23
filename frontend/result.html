@@ -80,9 +80,10 @@
             </div>
 
             <div class="tabs-bar" style="margin-bottom:10px;">
-              <button type="button" class="tab-btn active" id="btn-view-annotated">กรอบ OK / NOK</button>
-              <button type="button" class="tab-btn hidden" id="btn-view-heatmap">Heatmap</button>
+              <button type="button" class="tab-btn active" id="btn-view-annotated">Detection</button>
+              <button type="button" class="tab-btn hidden" id="btn-view-heatmap">Anomaly Heatmap</button>
               <button type="button" class="tab-btn hidden" id="btn-view-fgdebug">FG Debug</button>
+              <button type="button" class="tab-btn hidden" id="btn-view-reference">Reference Image</button>
               <button type="button" class="tab-btn" id="btn-view-original">Original</button>
             </div>
 
@@ -90,6 +91,7 @@
               <img id="res-img-annotated" alt="OK / NOK Bounding Box" />
               <img id="res-img-heatmap" class="hidden" alt="PatchCore Anomaly Heatmap" />
               <img id="res-img-fgdebug" class="hidden" alt="Foreground Isolation Debug" />
+              <div id="res-reference-pane" class="hidden" style="width:100%;height:100%;overflow:auto;padding:12px;background:#0f172a;color:#e2e8f0;"></div>
               <img id="res-img-original" class="hidden" alt="Original Image" />
             </div>
 
@@ -127,6 +129,9 @@
                 <div class="kv-v tabular" id="meta-counts">-</div>
               </div>
             </div>
+
+            <div id="res-recommendations-box" class="alert alert-warning hidden" style="margin-bottom:12px;"></div>
+            <div id="res-models-grid" class="grid-2" style="margin-bottom:14px;gap:10px;"></div>
 
             <div style="font-size:13px;font-weight:700;margin-bottom:8px;color:var(--text-secondary);">Detected Regions & Defects</div>
             <div id="res-detections-list" class="stack-12"></div>
@@ -167,6 +172,7 @@
   </div>
 
   <script src="js/config.js"></script>
+  <script src="js/decision_engine.js"></script>
   <script src="js/browser_vision.js"></script>
   <script src="js/layout.js"></script>
   <script src="js/result.js"></script>

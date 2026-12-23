@@ -23,6 +23,7 @@
     QCLayout.mount("settings");
     bindTabs();
     bindAnnotator();
+    bindValidationTab();
     bindProductsForm();
     bindSettingsForm();
     bindConnectionForm();
@@ -51,7 +52,7 @@
     document.querySelectorAll("#settings-tabs .tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tabName);
     });
-    ["train", "products", "vision", "connection"].forEach((t) => {
+    ["train", "validation", "products", "vision", "connection"].forEach((t) => {
       const panel = document.getElementById(`panel-${t}`);
       if (panel) panel.classList.toggle("hidden", t !== tabName);
     });
@@ -193,27 +194,28 @@
         e.target.value = "";
         if (!files.length) return;
         QCApp.showToast(`กำลังบันทึกภาพ ${sampleType} จำนวน ${files.length} รูป...`, "info");
+        const targetPid = document.getElementById("train-product-id")?.value || "GENERAL";
         let added = 0;
         for (const f of files) {
           try {
             if (usePythonBackend) {
               const fd = new FormData();
               fd.append("file", f);
-              fd.append("product_id", "GENERAL");
+              fd.append("product_id", targetPid);
               fd.append("sample_type", sampleType);
               fd.append("annotations_json", "[]");
               await QCApp.apiFetch("/api/training/samples", { method: "POST", body: fd });
             } else {
               const compressed = await QCBrowserVision.compressImage(f, 640, 0.78);
               await QCApp.cloudAddTrainingSample({
-                product_id: "GENERAL",
+                product_id: targetPid,
                 sample_type: sampleType,
                 image_name: f.name || `${sampleType}_${Date.now()}.jpg`,
                 image_data_url: compressed.dataUrl,
                 image_width: compressed.width,
                 image_height: compressed.height,
                 annotations: [],
-                notes: sampleType === "OK" ? "Good Reference" : "Defect Sample",
+                notes: sampleType === "OK" ? "Reference OK" : "Reference NG",
               });
             }
             added++;
@@ -419,13 +421,19 @@
           const thumbHtml = thumbSrc
             ? `<img class="list-thumb" src="${QCApp.escapeHtml(thumbSrc)}" alt="Sample" />`
             : `<div class="list-thumb" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--text-muted);">IMG</div>`;
+          const isPrimary = Boolean(s.is_primary || String(s.notes || "").includes("[PRIMARY]"));
+          const isOkSample = String(s.sample_type || "").toUpperCase() === "OK";
+          const primaryBtn = isOkSample
+            ? `<button type="button" class="btn ${isPrimary ? "btn-ok" : "btn-secondary"} btn-sm" onclick="window._setPrimarySample('${s.id}','${QCApp.escapeHtml(s.product_id || "GENERAL")}')">${isPrimary ? "★ หลัก" : "ตั้งหลัก"}</button>`
+            : "";
           return `
             <div class="list-row">
               ${thumbHtml}
               <div class="list-meta">
-                <div class="list-title">Sample #${s.id} · ${QCApp.escapeHtml(s.sample_type)}</div>
-                <div class="list-sub">กรอบ OK: ${okN} · กรอบ NOK: ${ngN} · ${s.image_width || 0}×${s.image_height || 0}</div>
+                <div class="list-title">${QCApp.escapeHtml(s.product_id || "GENERAL")} · ${QCApp.escapeHtml(s.sample_type)}${isPrimary ? " (Primary)" : ""}</div>
+                <div class="list-sub">Sample #${s.id} · ${s.image_width || 0}×${s.image_height || 0}</div>
               </div>
+              ${primaryBtn}
               <button type="button" class="btn btn-danger-outline btn-sm" onclick="window._deleteSample('${s.id}')">ลบ</button>
             </div>`;
         })
@@ -434,6 +442,24 @@
       wrap.innerHTML = `<div class="form-hint">ไม่สามารถโหลดชุดภาพเทรนได้</div>`;
     }
   }
+
+  window._setPrimarySample = async (id, pid) => {
+    try {
+      if (usePythonBackend) {
+        await QCApp.apiFetch(`/api/training/samples/${id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ annotations: [], notes: "[PRIMARY] Primary Reference OK" }),
+        });
+      } else {
+        await QCApp.cloudSetPrimarySample(id, pid);
+      }
+      QCApp.showToast("ตั้งเป็นภาพอ้างอิงหลัก (Primary Reference) แล้ว", "success");
+      await loadTrainingSamples();
+    } catch (err) {
+      QCApp.showToast(err.message, "error");
+    }
+  };
 
   window._deleteSample = async (id) => {
     try {
@@ -453,12 +479,14 @@
     const epochs = Number(document.getElementById("train-epochs").value || 25);
     const runYolo = document.getElementById("toggle-run-yolo").checked;
 
+    const targetPid = document.getElementById("train-product-id")?.value || "GENERAL";
+
     if (usePythonBackend) {
       try {
         const res = await QCApp.apiFetch("/api/training/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ product_id: "GENERAL", epochs, run_yolo: runYolo }),
+          body: JSON.stringify({ product_id: targetPid, epochs, run_yolo: runYolo }),
         });
         if (!res.started) {
           QCApp.showToast(res.message || "ยังไม่สามารถเริ่มเทรนได้", "warning", 4500);
@@ -472,11 +500,11 @@
       return;
     }
 
-    // Standalone Vercel + Supabase Cloud Auto-Training (MobileNet v2 PatchCore — FREE, ZERO box drawing!)
+    // Standalone Vercel + Supabase Cloud Auto-Training (PatchCore v4 Per-Product Calibration)
     const samples = await QCApp.cloudListTrainingSamples();
     const okSamples = samples.filter((s) => String(s.sample_type || "").toUpperCase() === "OK");
     if (okSamples.length < 2) {
-      QCApp.showToast(`กรุณาเพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 2 รูป (แนะนำ 5–10 รูป) เพื่อให้ AI เรียนรู้สินค้าที่สมบูรณ์`, "warning", 5000);
+      QCApp.showToast(`กรุณาเพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 2 รูป (แนะนำ 5–10 รูปหลายมุม/แสง) เพื่อให้ AI เรียนรู้สินค้าที่สมบูรณ์`, "warning", 5000);
       return;
     }
 
@@ -486,26 +514,30 @@
       updateTrainingUI({
         status: "running",
         progress: 10,
-        stage: "Loading MobileNet v2 AI (Free On-Device)",
-        message: `AI กำลังแยกวัตถุและเรียนรู้จากภาพจริง ${samples.length} ภาพอัตโนมัติ...`,
+        stage: `Loading MobileNet v2 PatchCore v4 (${targetPid})`,
+        message: `AI กำลังสกัด Embeddings + 5-Metric Shape + Calibration จากภาพ ${samples.length} ภาพ...`,
       });
 
-      const model = await QCBrowserVision.trainFromSamples(samples, (pct, msg) => {
-        updateTrainingUI({
-          status: "running",
-          progress: pct,
-          stage: "AI Auto-Training (PatchCore)",
-          message: msg,
-        });
-      });
+      const model = await QCBrowserVision.trainFromSamples(
+        samples,
+        (pct, msg) => {
+          updateTrainingUI({
+            status: "running",
+            progress: pct,
+            stage: `AI Auto-Training PatchCore v4 (${targetPid})`,
+            message: msg,
+          });
+        },
+        targetPid
+      );
 
-      const { synced } = await QCApp.cloudSaveBrowserModel(model);
+      const { synced } = await QCApp.cloudSaveBrowserModel(model, targetPid);
       updateTrainingUI({
         status: "completed",
         progress: 100,
-        stage: "AI MobileNet v2 PatchCore Ready",
-        message: `AI เรียนรู้สำเร็จจาก ${model.sample_count} ภาพ (OK ${model.ok_count} รูป / NG ${model.ng_count} รูป) · จับเฉพาะตัววัตถุตรงหน้าอัตโนมัติ${
-          synced ? " · บันทึกขึ้น Supabase แล้ว" : ""
+        stage: `PatchCore v4 Ready (${targetPid})`,
+        message: `เรียนรู้สำเร็จจาก OK ${model.ok_count} รูป / NG ${model.ng_count} รูป · Base Mean=${model.calibration.ok_global_mean} / Max=${model.calibration.ok_global_max} / Std=${model.calibration.ok_global_std} · Th=${model.calibration.global_threshold}${
+          synced ? " · บันทึก Supabase แล้ว" : ""
         }`,
       });
       QCApp.showToast("AI เรียนรู้สำเร็จ! ไปที่หน้า Inspect เพื่อถ่ายตรวจสินค้าได้เลย", "success", 4500);
@@ -700,6 +732,15 @@
         items = await QCApp.cloudListProducts();
       }
       window._cachedProducts = items;
+      // Populate Product ID dropdowns in Train & Validation tabs
+      const optHtml =
+        `<option value="GENERAL">GENERAL (ค่าเริ่มต้นทุกสินค้า)</option>` +
+        items.map((p) => `<option value="${QCApp.escapeHtml(p.product_id)}">${QCApp.escapeHtml(p.product_id)} — ${QCApp.escapeHtml(p.product_name)}</option>`).join("");
+      const trainSel = document.getElementById("train-product-id");
+      const valSel = document.getElementById("val-product-id");
+      if (trainSel) trainSel.innerHTML = optHtml;
+      if (valSel) valSel.innerHTML = optHtml;
+
       if (!items.length) {
         list.innerHTML = `<div class="form-hint">ยังไม่มีมาตรฐานชิ้นงาน — เพิ่มมาตรฐานใหม่ด้านบน</div>`;
         return;
@@ -873,22 +914,175 @@
   }
 
   // ------------------------------------------------------------------
-  // AI VISION, BACKEND & SUPABASE CONNECTION
+  // MODEL VALIDATION TAB (HOLD-OUT DATASET + CONFUSION MATRIX + METRICS)
+  // NEVER mutates or updates training baseline!
+  // ------------------------------------------------------------------
+  let valOkFiles = [];
+  let valNgFiles = [];
+
+  function bindValidationTab() {
+    const okInput = document.getElementById("val-ok-files");
+    const ngInput = document.getElementById("val-ng-files");
+    const runBtn = document.getElementById("btn-run-validation");
+    const clrBtn = document.getElementById("btn-clear-validation");
+    if (!okInput || !ngInput || !runBtn) return;
+
+    okInput.addEventListener("change", (e) => {
+      valOkFiles.push(...Array.from(e.target.files || []));
+      document.getElementById("val-ok-count").textContent = valOkFiles.length;
+      e.target.value = "";
+    });
+    ngInput.addEventListener("change", (e) => {
+      valNgFiles.push(...Array.from(e.target.files || []));
+      document.getElementById("val-ng-count").textContent = valNgFiles.length;
+      e.target.value = "";
+    });
+    clrBtn?.addEventListener("click", () => {
+      valOkFiles = [];
+      valNgFiles = [];
+      document.getElementById("val-ok-count").textContent = "0";
+      document.getElementById("val-ng-count").textContent = "0";
+      document.getElementById("val-results-wrap")?.classList.add("hidden");
+    });
+
+    runBtn.addEventListener("click", async () => {
+      const allCases = [
+        ...valOkFiles.map((f) => ({ file: f, groundTruth: "OK" })),
+        ...valNgFiles.map((f) => ({ file: f, groundTruth: "NG" })),
+      ];
+      if (!allCases.length) {
+        QCApp.showToast("กรุณาเลือกภาพทดสอบ OK หรือ NG อย่างน้อย 1 ภาพ", "warning");
+        return;
+      }
+
+      const pid = document.getElementById("val-product-id")?.value || "GENERAL";
+      runBtn.disabled = true;
+      const origHtml = runBtn.innerHTML;
+      const rows = [];
+
+      try {
+        const [modelStore, settingsBundle, trainingSamples] = await Promise.all([
+          QCApp.cloudGetBrowserModel(),
+          QCApp.cloudGetSettings(),
+          QCApp.cloudListTrainingSamples(),
+        ]);
+        const prodStd = (window._cachedProducts || []).find((p) => p.product_id === pid) || null;
+
+        for (let i = 0; i < allCases.length; i++) {
+          const item = allCases[i];
+          runBtn.innerHTML = `<span class="spinner"></span><span>กำลังทดสอบภาพ ${i + 1}/${allCases.length} (${item.groundTruth})...</span>`;
+          let res = null;
+          if (usePythonBackend) {
+            const fd = new FormData();
+            fd.append("file", item.file);
+            fd.append("product_id", pid === "GENERAL" ? "" : pid);
+            fd.append("defect_only_mode", "true");
+            res = await QCApp.apiFetch("/api/inspection/run", { method: "POST", body: fd });
+          } else {
+            res = await QCBrowserVision.inspectImage(
+              item.file,
+              { product_id: pid === "GENERAL" ? "" : pid, product_name: prodStd?.product_name || "" },
+              prodStd,
+              modelStore,
+              settingsBundle,
+              true,
+              trainingSamples,
+              true
+            );
+          }
+          rows.push({
+            name: item.file.name,
+            gt: item.groundTruth,
+            pred: res.decision,
+            score: res.score,
+            threshold: res.threshold,
+            ratio: res.baseline?.baseline_ratio ?? null,
+            aiJudge: res.ai_vision_judge?.assessment || "N/A",
+            reason: res.decision_reason || "",
+          });
+        }
+
+        // Confusion Matrix (Positive = NG, Negative = OK; REVIEW counted transparently)
+        let tp = 0, tn = 0, fp = 0, fn = 0, revOk = 0, revNg = 0;
+        for (const r of rows) {
+          if (r.gt === "NG") {
+            if (r.pred === "NG") tp++;
+            else if (r.pred === "OK") fn++;
+            else revNg++;
+          } else {
+            if (r.pred === "OK") tn++;
+            else if (r.pred === "NG") fp++;
+            else revOk++;
+          }
+        }
+        const totalOk = valOkFiles.length;
+        const totalNg = valNgFiles.length;
+        const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
+        const recall = tp + fn > 0 ? tp / (tp + fn) : 0;
+        const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+        const fpr = totalOk > 0 ? fp / totalOk : 0;
+
+        document.getElementById("val-model-version-badge").textContent = `${pid} · ${usePythonBackend ? "Python Anomalib" : QCBrowserVision.MODEL_VERSION}`;
+        document.getElementById("val-results-wrap").classList.remove("hidden");
+        document.getElementById("val-metrics-grid").innerHTML = `
+          <div class="kv-item"><div class="kv-k">OK / NG Samples</div><div class="kv-v tabular">OK: ${totalOk} · NG: ${totalNg}</div></div>
+          <div class="kv-item"><div class="kv-k">False Positive Rate (FPR)</div><div class="kv-v tabular" style="color:${fpr <= 0.1 ? "var(--ok-text)" : "var(--ng-text)"};">${(fpr * 100).toFixed(1)}%</div></div>
+          <div class="kv-item"><div class="kv-k">Precision</div><div class="kv-v tabular">${(precision * 100).toFixed(1)}%</div></div>
+          <div class="kv-item"><div class="kv-k">Recall</div><div class="kv-v tabular">${(recall * 100).toFixed(1)}%</div></div>
+          <div class="kv-item"><div class="kv-k">F1 Score</div><div class="kv-v tabular">${(f1 * 100).toFixed(1)}%</div></div>
+          <div class="kv-item"><div class="kv-k">REVIEW (OK / NG)</div><div class="kv-v tabular">${revOk} / ${revNg}</div></div>
+        `;
+        document.getElementById("val-confusion-matrix").innerHTML = `
+          <div class="kv-item" style="border-color:var(--ok-border);background:var(--ok-soft);"><div class="kv-k">True Negative (OK → OK)</div><div class="kv-v tabular" style="font-size:20px;color:var(--ok-text);">${tn}</div></div>
+          <div class="kv-item" style="border-color:var(--ng-border);background:var(--ng-soft);"><div class="kv-k">False Positive (OK → NG)</div><div class="kv-v tabular" style="font-size:20px;color:var(--ng-text);">${fp}</div></div>
+          <div class="kv-item" style="border-color:var(--review-border);background:var(--review-soft);"><div class="kv-k">False Negative (NG → OK)</div><div class="kv-v tabular" style="font-size:20px;color:var(--review-text);">${fn}</div></div>
+          <div class="kv-item" style="border-color:var(--ok-border);background:var(--ok-soft);"><div class="kv-k">True Positive (NG → NG)</div><div class="kv-v tabular" style="font-size:20px;color:var(--ok-text);">${tp}</div></div>
+        `;
+        document.getElementById("val-per-image-list").innerHTML = rows
+          .map((r) => `
+            <div class="list-row">
+              <span class="badge ${QCApp.badgeClass(r.pred)}">${QCApp.escapeHtml(r.pred)}</span>
+              <div class="list-meta">
+                <div class="list-title">${QCApp.escapeHtml(r.name)} (จริง: ${r.gt})</div>
+                <div class="list-sub">Raw=${r.score != null ? Number(r.score).toFixed(3) : "-"} / Th=${r.threshold != null ? Number(r.threshold).toFixed(3) : "-"} · AI Judge: ${QCApp.escapeHtml(r.aiJudge)} · ${QCApp.escapeHtml(r.reason.slice(0, 110))}</div>
+              </div>
+            </div>`)
+          .join("");
+        QCApp.showToast(`Validation เสร็จสิ้น (${rows.length} ภาพ · FPR ${(fpr * 100).toFixed(1)}%)`, "success");
+      } catch (err) {
+        QCApp.showToast(`Validation Error: ${err.message}`, "error", 5000);
+      } finally {
+        runBtn.disabled = false;
+        runBtn.innerHTML = origHtml;
+        if (window.lucide) window.lucide.createIcons();
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // AI VISION JUDGE (SERVER ENV), BACKEND & SUPABASE CONNECTION
   // ------------------------------------------------------------------
   async function refreshAIVisionBadge() {
     const badge = document.getElementById("ai-vision-status-badge");
+    const detail = document.getElementById("ai-server-env-detail");
     if (!badge) return;
     const st = await QCApp.getAIVisionStatus(true);
     if (st.server_key_configured) {
-      badge.textContent = "Ready (Vercel Server Key)";
+      badge.textContent = `Active (${st.groq_configured ? "Groq Vision" : "Gemini Vision"})`;
       badge.className = "badge badge-ok";
-    } else if (st.local_key_configured) {
-      badge.textContent = "Ready (Device Key)";
-      badge.className = "badge badge-ok";
+      if (detail) {
+        detail.className = "alert alert-success";
+        detail.innerHTML = `<i data-lucide="shield-check"></i><div><strong>AI Vision Judge พร้อมใช้งาน (Server Environment):</strong> โมเดล <code>${QCApp.escapeHtml(st.model)}</code> — ส่งภาพจริง + Reference Images ไปวิเคราะห์ร่วมกับ PatchCore/YOLO/OpenCV อัตโนมัติ</div>`;
+      }
     } else {
-      badge.textContent = "Not Configured";
+      badge.textContent = "Server ENV Not Configured";
       badge.className = "badge badge-review";
+      if (detail) {
+        detail.className = "alert alert-warning";
+        detail.innerHTML = `<i data-lucide="alert-triangle"></i><div>ยังไม่ได้ตั้งค่า <code>GROQ_API_KEY</code> หรือ <code>GEMINI_API_KEY</code> ใน Vercel Environment Variables / เซิร์ฟเวอร์ Python — ระบบจะทำงานด้วย PatchCore + OpenCV และแสดง AI Vision Judge เป็น NOT_AVAILABLE</div>`;
+      }
     }
+    if (window.lucide) window.lucide.createIcons();
   }
 
   function bindConnectionForm() {
@@ -896,40 +1090,6 @@
     document.getElementById("conn-backend-url").value = QCApp.getBackendUrl();
     document.getElementById("conn-sb-url").value = sb.url;
     document.getElementById("conn-sb-key").value = sb.key;
-    const groqInput = document.getElementById("conn-groq-key");
-    if (groqInput) groqInput.value = QCApp.getGroqApiKey();
-    const gInput = document.getElementById("conn-gemini-key");
-    if (gInput) gInput.value = QCApp.getGeminiApiKey();
-
-    const btnSaveAi = document.getElementById("btn-save-ai-key");
-    if (btnSaveAi) {
-      btnSaveAi.addEventListener("click", async () => {
-        const groqKey = (document.getElementById("conn-groq-key")?.value || "").trim();
-        const gemKey = (document.getElementById("conn-gemini-key")?.value || "").trim();
-        if (!groqKey && !gemKey) {
-          QCApp.showToast("กรุณาวาง Groq API Key (gsk_...) หรือ Gemini Key ก่อนบันทึก", "warning");
-          return;
-        }
-        QCApp.setGroqApiKey(groqKey);
-        QCApp.setGeminiApiKey(gemKey);
-        await refreshAIVisionBadge();
-        QCLayout.refreshStatusPills();
-        QCApp.showToast("เปิดใช้งาน Auto AI Vision แล้ว! ถ่ายรูปตรวจสินค้าได้ทันทีโดยไม่ต้องเทรน", "success", 4500);
-      });
-    }
-
-    const btnClearAi = document.getElementById("btn-clear-ai-key");
-    if (btnClearAi) {
-      btnClearAi.addEventListener("click", async () => {
-        QCApp.setGroqApiKey("");
-        QCApp.setGeminiApiKey("");
-        if (document.getElementById("conn-groq-key")) document.getElementById("conn-groq-key").value = "";
-        if (document.getElementById("conn-gemini-key")) document.getElementById("conn-gemini-key").value = "";
-        await refreshAIVisionBadge();
-        QCLayout.refreshStatusPills();
-        QCApp.showToast("ล้าง AI Key ในเครื่องนี้แล้ว", "info");
-      });
-    }
 
     document.getElementById("btn-save-conn").addEventListener("click", async () => {
       const bUrl = document.getElementById("conn-backend-url").value.trim();

@@ -21,7 +21,11 @@
       <div class="tabs-bar" id="settings-tabs">
         <button type="button" class="tab-btn active" data-tab="train">
           <i data-lucide="sparkles"></i>
-          <span>เทรน AI</span>
+          <span>เทรน & Reference</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="validation">
+          <i data-lucide="bar-chart-3"></i>
+          <span>Validation</span>
         </button>
         <button type="button" class="tab-btn" data-tab="products">
           <i data-lucide="package"></i>
@@ -67,14 +71,22 @@
             </div>
           </div>
 
-          <!-- Simple 2-Button Zero-Draw Upload (Multi-select + Camera) -->
+          <!-- Product ID Selector for Per-Product Reference & Calibration -->
+          <div class="form-group" style="margin-bottom:12px;">
+            <label class="form-label" for="train-product-id">Product ID สำหรับจัดเก็บภาพ Reference และ Calibrate Threshold</label>
+            <select id="train-product-id" class="form-select">
+              <option value="GENERAL">GENERAL (ค่าเริ่มต้นทุกสินค้า)</option>
+            </select>
+          </div>
+
+          <!-- Reference Image Uploaders: Reference OK | Reference NG | Reference Defects -->
           <div class="grid-2-desktop" style="display:grid;gap:12px;">
             <div class="card" style="background:var(--surface-subtle);padding:14px;">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-                <strong style="color:var(--ok-text);font-size:14px;">1. เพิ่มรูปสินค้าปกติ (OK)</strong>
+                <strong style="color:var(--ok-text);font-size:14px;">1. Reference OK (ภาพมาตรฐานผ่าน)</strong>
                 <span id="ok-sample-count" class="badge badge-ok">0 รูป</span>
               </div>
-              <p class="form-hint" style="margin:0 0 10px;">ถ่ายสินค้าที่สมบูรณ์หลายมุม/ระยะ AI จะเรียนรู้ว่าแบบนี้คือผ่าน (OK)</p>
+              <p class="form-hint" style="margin:0 0 10px;">เพิ่มภาพสินค้าสมบูรณ์หลายมุมและหลายสภาพแสง (แนะนำ 5–10 รูป) เพื่อสร้าง Baseline ที่ไม่เกิด False NOK</p>
               <div class="grid-2">
                 <label class="btn btn-ok btn-sm" style="cursor:pointer;">
                   <i data-lucide="camera"></i>
@@ -91,10 +103,10 @@
 
             <div class="card" style="background:var(--surface-subtle);padding:14px;">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-                <strong style="color:var(--ng-text);font-size:14px;">2. เพิ่มรูปสินค้าเสีย (NG · ไม่บังคับ)</strong>
+                <strong style="color:var(--ng-text);font-size:14px;">2. Reference NG / Defects (ภาพตัวอย่างตำหนิ)</strong>
                 <span id="ng-sample-count" class="badge badge-ng">0 รูป</span>
               </div>
-              <p class="form-hint" style="margin:0 0 10px;">เพิ่มรูปสินค้าที่มีตำหนิ AI จะหาจุดที่ต่างจากรูป OK เองอัตโนมัติ</p>
+              <p class="form-hint" style="margin:0 0 10px;">เพิ่มภาพสินค้าเสีย/ขาด/มีรอย เพื่อให้ AI Vision Judge และ PatchCore เปรียบเทียบได้แม่นยำขึ้น</p>
               <div class="grid-2">
                 <label class="btn btn-ng btn-sm" style="cursor:pointer;">
                   <i data-lucide="camera"></i>
@@ -219,6 +231,60 @@
           </div>
           <div id="training-samples-list" class="grid-2-desktop" style="display:grid;gap:10px;">
             <div class="form-hint">กำลังโหลดภาพตัวอย่าง...</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ================================================================
+           TAB 1B: MODEL VALIDATION (HOLD-OUT DATASET & CONFUSION MATRIX)
+           ================================================================ -->
+      <div id="panel-validation" class="hidden stack-16">
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="bar-chart-3"></i> Model Validation (ทดสอบความแม่นยำด้วยชุดข้อมูลแยก)</h2>
+            <span id="val-model-version-badge" class="badge badge-blue">PatchCore v4</span>
+          </div>
+          <p class="form-hint" style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">
+            เลือกภาพทดสอบจริงที่<strong>แยกออกจากชุดฝึก</strong> (ภาพปกติหลายสภาพแสง/มุม + ภาพมีตำหนิ) ระบบจะประเมินโดย<strong>ไม่นำภาพทดสอบไปปรับ Baseline</strong> และคำนวณ Confusion Matrix, Precision, Recall, F1 และ False Positive Rate (FPR)
+          </p>
+
+          <div class="form-group" style="margin-bottom:12px;">
+            <label class="form-label" for="val-product-id">Product ID ที่ต้องการทดสอบ</label>
+            <select id="val-product-id" class="form-select">
+              <option value="GENERAL">GENERAL (ค่าเริ่มต้น)</option>
+            </select>
+          </div>
+
+          <div class="grid-2" style="gap:10px;margin-bottom:12px;">
+            <label class="btn btn-ok-outline btn-sm" style="cursor:pointer;">
+              <i data-lucide="check-circle-2"></i>
+              <span>เลือกภาพทดสอบ OK (<span id="val-ok-count">0</span>)</span>
+              <input type="file" id="val-ok-files" accept="image/*" multiple class="hidden" />
+            </label>
+            <label class="btn btn-ng-outline btn-sm" style="cursor:pointer;">
+              <i data-lucide="x-circle"></i>
+              <span>เลือกภาพทดสอบ NG (<span id="val-ng-count">0</span>)</span>
+              <input type="file" id="val-ng-files" accept="image/*" multiple class="hidden" />
+            </label>
+          </div>
+
+          <div style="display:flex;gap:8px;margin-bottom:14px;">
+            <button type="button" id="btn-run-validation" class="btn btn-primary btn-block">
+              <i data-lucide="play"></i>
+              <span>เริ่มทดสอบความแม่นยำ (Run Validation)</span>
+            </button>
+            <button type="button" id="btn-clear-validation" class="btn btn-secondary btn-sm">ล้าง</button>
+          </div>
+
+          <div id="val-results-wrap" class="hidden stack-12">
+            <!-- Metrics KPIs -->
+            <div class="kv-grid" id="val-metrics-grid"></div>
+            <!-- 2x2 Confusion Matrix -->
+            <div style="font-size:13px;font-weight:700;color:var(--text-secondary);">Confusion Matrix (Positive = NG / Defect, Negative = OK)</div>
+            <div class="grid-2" id="val-confusion-matrix" style="gap:8px;"></div>
+            <!-- Per-image Results -->
+            <div style="font-size:13px;font-weight:700;color:var(--text-secondary);">ผลรายภาพ</div>
+            <div id="val-per-image-list" class="stack-12"></div>
           </div>
         </section>
       </div>
@@ -433,39 +499,24 @@
       </div>
 
       <!-- ================================================================
-           TAB 4: AI VISION, BACKEND & SUPABASE CONNECTION
+           TAB 4: AI VISION JUDGE (SERVER ENV), BACKEND & SUPABASE CONNECTION
            ================================================================ -->
       <div id="panel-connection" class="hidden stack-16">
-        <!-- Auto AI Vision Card -->
+        <!-- Server-Side AI Vision Judge Status Card (No Secret Keys in Frontend!) -->
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title"><i data-lucide="scan-eye"></i> Auto AI Vision (ตรวจจับตำหนิอัตโนมัติด้วย Gemini 2.5 Flash)</h2>
+            <h2 class="card-title"><i data-lucide="scan-eye"></i> AI Vision Judge & AI Advisory (Server Environment)</h2>
             <span id="ai-vision-status-badge" class="badge badge-neutral">Checking...</span>
           </div>
 
           <p class="form-hint" style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">
-            เปิดใช้งานเพื่อให้ AI วิเคราะห์ภาพสินค้าได้เองทันที (ไม่ต้องเทรนก่อนก็ได้) ว่าสินค้าผ่าน (<strong>OK</strong>) หรือมีตำหนิ (<strong>NG</strong>) พร้อมวาดกรอบสีเขียว/แดง และอธิบายจุดเสียเป็นภาษาไทย และหากคุณมีภาพเทรน 10 ภาพ ระบบจะส่งภาพอ้างอิงให้ AI ดูร่วมด้วยเพื่อให้แม่นยำตามมาตรฐานโรงงานของคุณยิ่งขึ้น
+            เพื่อความปลอดภัย ระบบเก็บ API Key ไว้ฝั่ง <strong>Server Environment เท่านั้น</strong> (ห้ามเก็บ Secret Key ใน Frontend)
+            ตั้งค่า <code>GROQ_API_KEY</code> (แนะนำ: โมเดล <strong>Llama 4 Scout Vision</strong> ฟรี) หรือ <code>GEMINI_API_KEY</code> (<strong>Gemini 2.5 Flash</strong>) ใน Vercel Environment Variables หรือตัวแปรระบบของเซิร์ฟเวอร์ Python
           </p>
 
-          <div class="stack-12">
-            <div class="form-group">
-              <label class="form-label" for="conn-groq-key">Groq Vision API Key (แนะนำ · ฟรี 100% ทุกอีเมล ไม่ต้องผูกบัตร)</label>
-              <input id="conn-groq-key" type="password" class="form-input" placeholder="gsk_..." autocomplete="off" />
-              <span class="form-hint">
-                รับ Key ฟรีที่ <a href="https://console.groq.com/keys" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:underline;">console.groq.com/keys</a>
-                · ใช้โมเดล <strong>Llama 4 Scout Vision</strong> ตรวจสินค้าได้ทันทีโดย<strong>ไม่ต้องเทรนก่อน</strong> (หรือตั้ง <code>GROQ_API_KEY</code> ใน Vercel)
-              </span>
-            </div>
-
-            <div class="form-group">
-              <label class="form-label" for="conn-gemini-key">Gemini Vision API Key (ทางเลือก — สำหรับ Gmail ส่วนตัว)</label>
-              <input id="conn-gemini-key" type="password" class="form-input" placeholder="AIzaSy..." autocomplete="off" />
-            </div>
-
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" id="btn-save-ai-key" class="btn btn-primary btn-sm">บันทึก AI Vision Key</button>
-              <button type="button" id="btn-clear-ai-key" class="btn btn-secondary btn-sm">ล้าง Key ในเครื่องนี้</button>
-            </div>
+          <div id="ai-server-env-detail" class="alert alert-info">
+            <i data-lucide="shield-check"></i>
+            <div>กำลังตรวจสอบสถานะ AI Vision Judge บนเซิร์ฟเวอร์...</div>
           </div>
         </section>
 
@@ -508,6 +559,7 @@
   </div>
 
   <script src="js/config.js"></script>
+  <script src="js/decision_engine.js"></script>
   <script src="js/browser_vision.js"></script>
   <script src="js/layout.js"></script>
   <script src="js/settings.js"></script>

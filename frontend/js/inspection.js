@@ -111,16 +111,19 @@
       document.getElementById("tab-show-annotated").classList.toggle("active", mode === "annotated");
       document.getElementById("tab-show-heatmap")?.classList.toggle("active", mode === "heatmap");
       document.getElementById("tab-show-fgdebug")?.classList.toggle("active", mode === "fgdebug");
+      document.getElementById("tab-show-reference")?.classList.toggle("active", mode === "reference");
       document.getElementById("tab-show-original").classList.toggle("active", mode === "original");
       document.getElementById("result-annotated-img").classList.toggle("hidden", mode !== "annotated");
       document.getElementById("result-heatmap-img")?.classList.toggle("hidden", mode !== "heatmap");
       document.getElementById("result-fgdebug-img")?.classList.toggle("hidden", mode !== "fgdebug");
+      document.getElementById("result-reference-pane")?.classList.toggle("hidden", mode !== "reference");
       document.getElementById("result-original-img").classList.toggle("hidden", mode !== "original");
     };
     window._setInspectResultView = setResultView;
     document.getElementById("tab-show-annotated").addEventListener("click", () => setResultView("annotated"));
     document.getElementById("tab-show-heatmap")?.addEventListener("click", () => setResultView("heatmap"));
     document.getElementById("tab-show-fgdebug")?.addEventListener("click", () => setResultView("fgdebug"));
+    document.getElementById("tab-show-reference")?.addEventListener("click", () => setResultView("reference"));
     document.getElementById("tab-show-original").addEventListener("click", () => setResultView("original"));
   }
 
@@ -336,7 +339,10 @@
           settingsBundle,
           defectOnly,
           trainingSamples,
-          useFgIsolation
+          useFgIsolation,
+          (stepNum, stepText) => {
+            btn.innerHTML = `<span class="spinner"></span><span>ขั้นที่ ${stepNum}/11: ${QCApp.escapeHtml(stepText)}</span>`;
+          }
         );
         result = await QCApp.cloudSaveInspection(computed);
       }
@@ -463,6 +469,59 @@
       }
     }
 
+    const refTab = document.getElementById("tab-show-reference");
+    const refPane = document.getElementById("result-reference-pane");
+    const refOkUrls = res.reference_ok_urls || (res.opencv_analysis && res.opencv_analysis.reference_ok_urls) || [];
+    const refNgUrls = res.reference_ng_urls || (res.opencv_analysis && res.opencv_analysis.reference_ng_urls) || [];
+    if (refTab && refPane) {
+      if (refOkUrls.length || refNgUrls.length) {
+        refTab.classList.remove("hidden");
+        refPane.innerHTML = `
+          <div style="font-size:12px;font-weight:700;margin-bottom:8px;">Reference Images สำหรับเปรียบเทียบ (${QCApp.escapeHtml(res.product_id || "GENERAL")})</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px;">
+            ${refOkUrls.map((u, idx) => `<div style="text-align:center;"><img src="${QCApp.escapeHtml(QCApp.mediaUrl(u))}" style="width:100%;height:120px;object-fit:contain;background:#1e293b;border-radius:8px;border:2px solid #16a34a;" /><div style="font-size:11px;margin-top:3px;color:#86efac;">Reference OK #${idx + 1}</div></div>`).join("")}
+            ${refNgUrls.map((u, idx) => `<div style="text-align:center;"><img src="${QCApp.escapeHtml(QCApp.mediaUrl(u))}" style="width:100%;height:120px;object-fit:contain;background:#1e293b;border-radius:8px;border:2px solid #dc2626;" /><div style="font-size:11px;margin-top:3px;color:#fca5a5;">Reference NG #${idx + 1}</div></div>`).join("")}
+          </div>`;
+      } else {
+        refTab.classList.add("hidden");
+      }
+    }
+
+    // Recommendations Box
+    const recBox = document.getElementById("inline-recommendations-box");
+    const recs = res.recommendations || (res.opencv_analysis && res.opencv_analysis.recommendations) || [];
+    if (recBox) {
+      if (recs.length) {
+        recBox.classList.remove("hidden");
+        recBox.innerHTML = `<i data-lucide="lightbulb"></i><div><strong>คำแนะนำ:</strong> ${recs.map((x) => QCApp.escapeHtml(x)).join(" · ")}</div>`;
+      } else {
+        recBox.classList.add("hidden");
+      }
+    }
+
+    // 4-Model Assessment Breakdown Cards
+    const modelsGrid = document.getElementById("inline-models-grid");
+    const ma = res.model_assessments || (res.opencv_analysis && res.opencv_analysis.model_assessments) || null;
+    if (modelsGrid && ma) {
+      const card = (title, badgeTxt, subHtml) => `
+        <div class="kv-item" style="display:flex;flex-direction:column;gap:4px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="kv-k" style="margin:0;">${title}</span>
+            <span class="badge ${QCApp.badgeClass(badgeTxt)}">${QCApp.escapeHtml(badgeTxt)}</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);line-height:1.4;">${subHtml}</div>
+        </div>`;
+      const aiV = ma.ai_vision || {};
+      const aiDefectsTxt = (aiV.defects || []).length
+        ? `<br/><span style="color:var(--ng-text);">ตำหนิ: ${aiV.defects.map((d) => `${QCApp.escapeHtml(d.type)} (${QCApp.escapeHtml(d.location_description || "")})`).join(", ")}</span>`
+        : "";
+      modelsGrid.innerHTML =
+        card("AI Vision Judge", aiV.assessment || "NOT_AVAILABLE", `${QCApp.escapeHtml(aiV.reasoning_summary || "-")}${aiV.confidence ? ` (${Math.round(aiV.confidence * 100)}%)` : ""}${aiDefectsTxt}`) +
+        card("PatchCore", ma.patchcore?.assessment || "NOT_VERIFIED", QCApp.escapeHtml(ma.patchcore?.detail || "-")) +
+        card("YOLO", ma.yolo?.assessment || "NOT_AVAILABLE", QCApp.escapeHtml(ma.yolo?.detail || "NOT_AVAILABLE")) +
+        card("OpenCV & Shape", ma.opencv?.assessment || "OK", QCApp.escapeHtml(ma.opencv?.detail || "-"));
+    }
+
     // Default to clean OK/NOK bounding box frame (never opaque heatmap unless clicked)
     const debugOn = document.getElementById("toggle-fg-debug")?.checked;
     if (debugOn && fgDebugUrl) {
@@ -471,7 +530,7 @@
       window._setInspectResultView("annotated");
     }
 
-    document.getElementById("inline-model-used").textContent = res.model_used || "None (Not Ready)";
+    document.getElementById("inline-model-used").textContent = `${res.runtime_mode || (usePythonBackend ? "Full Python Backend" : "Standalone Cloud")} · ${res.model_used || "Not Ready"}`;
     const base = res.baseline || (res.opencv_analysis && res.opencv_analysis.patchcore_baseline) || null;
     const comp = res.shape_completeness || (res.opencv_analysis && res.opencv_analysis.shape_completeness) || null;
 
@@ -482,7 +541,7 @@
     const baseEl = document.getElementById("inline-baseline");
     if (baseEl) {
       baseEl.textContent = base
-        ? `Mean ${Number(base.ok_baseline_mean || 0).toFixed(3)} · Max ${Number(base.ok_baseline_max || 0).toFixed(3)}`
+        ? `Mean ${Number(base.ok_baseline_mean || 0).toFixed(3)} · Max ${Number(base.ok_baseline_max || 0).toFixed(3)} · Std ${Number(base.ok_baseline_std || 0).toFixed(3)}`
         : "N/A";
     }
     const compEl = document.getElementById("inline-completeness");

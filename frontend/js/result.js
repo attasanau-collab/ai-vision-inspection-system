@@ -23,16 +23,19 @@
       document.getElementById("btn-view-annotated").classList.toggle("active", mode === "annotated");
       document.getElementById("btn-view-heatmap")?.classList.toggle("active", mode === "heatmap");
       document.getElementById("btn-view-fgdebug")?.classList.toggle("active", mode === "fgdebug");
+      document.getElementById("btn-view-reference")?.classList.toggle("active", mode === "reference");
       document.getElementById("btn-view-original").classList.toggle("active", mode === "original");
       document.getElementById("res-img-annotated").classList.toggle("hidden", mode !== "annotated");
       document.getElementById("res-img-heatmap")?.classList.toggle("hidden", mode !== "heatmap");
       document.getElementById("res-img-fgdebug")?.classList.toggle("hidden", mode !== "fgdebug");
+      document.getElementById("res-reference-pane")?.classList.toggle("hidden", mode !== "reference");
       document.getElementById("res-img-original").classList.toggle("hidden", mode !== "original");
     };
     window._switchResView = switchView;
     document.getElementById("btn-view-annotated").addEventListener("click", () => switchView("annotated"));
     document.getElementById("btn-view-heatmap")?.addEventListener("click", () => switchView("heatmap"));
     document.getElementById("btn-view-fgdebug")?.addEventListener("click", () => switchView("fgdebug"));
+    document.getElementById("btn-view-reference")?.addEventListener("click", () => switchView("reference"));
     document.getElementById("btn-view-original").addEventListener("click", () => switchView("original"));
 
     document.getElementById("btn-export-pdf").addEventListener("click", () => {
@@ -184,6 +187,46 @@
     if (fgImg && fgTab && fgUrl) {
       fgImg.src = QCApp.mediaUrl(fgUrl);
       fgTab.classList.remove("hidden");
+    }
+    const refTab = document.getElementById("btn-view-reference");
+    const refPane = document.getElementById("res-reference-pane");
+    const refOkUrls = rec.reference_ok_urls || (rec.opencv_analysis && rec.opencv_analysis.reference_ok_urls) || [];
+    const refNgUrls = rec.reference_ng_urls || (rec.opencv_analysis && rec.opencv_analysis.reference_ng_urls) || [];
+    if (refTab && refPane && (refOkUrls.length || refNgUrls.length)) {
+      refTab.classList.remove("hidden");
+      refPane.innerHTML = `
+        <div style="font-size:12px;font-weight:700;margin-bottom:8px;">Reference Images (${QCApp.escapeHtml(rec.product_id || "GENERAL")})</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px;">
+          ${refOkUrls.map((u, i) => `<div style="text-align:center;"><img src="${QCApp.escapeHtml(QCApp.mediaUrl(u))}" style="width:100%;height:120px;object-fit:contain;background:#1e293b;border-radius:8px;border:2px solid #16a34a;" /><div style="font-size:11px;margin-top:3px;color:#86efac;">Reference OK #${i + 1}</div></div>`).join("")}
+          ${refNgUrls.map((u, i) => `<div style="text-align:center;"><img src="${QCApp.escapeHtml(QCApp.mediaUrl(u))}" style="width:100%;height:120px;object-fit:contain;background:#1e293b;border-radius:8px;border:2px solid #dc2626;" /><div style="font-size:11px;margin-top:3px;color:#fca5a5;">Reference NG #${i + 1}</div></div>`).join("")}
+        </div>`;
+    }
+    const recBox = document.getElementById("res-recommendations-box");
+    const recs = rec.recommendations || (rec.opencv_analysis && rec.opencv_analysis.recommendations) || [];
+    if (recBox) {
+      if (recs.length) {
+        recBox.classList.remove("hidden");
+        recBox.innerHTML = `<i data-lucide="lightbulb"></i><div><strong>คำแนะนำ:</strong> ${recs.map((x) => QCApp.escapeHtml(x)).join(" · ")}</div>`;
+      } else {
+        recBox.classList.add("hidden");
+      }
+    }
+    const resModelsGrid = document.getElementById("res-models-grid");
+    const ma = rec.model_assessments || (rec.opencv_analysis && rec.opencv_analysis.model_assessments) || null;
+    if (resModelsGrid && ma) {
+      const mCard = (title, badgeTxt, subTxt) => `
+        <div class="kv-item" style="display:flex;flex-direction:column;gap:4px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="kv-k" style="margin:0;">${title}</span>
+            <span class="badge ${QCApp.badgeClass(badgeTxt)}">${QCApp.escapeHtml(badgeTxt)}</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);line-height:1.4;">${QCApp.escapeHtml(subTxt || "-")}</div>
+        </div>`;
+      resModelsGrid.innerHTML =
+        mCard("AI Vision Judge", ma.ai_vision?.assessment || "NOT_AVAILABLE", ma.ai_vision?.reasoning_summary) +
+        mCard("PatchCore", ma.patchcore?.assessment || "NOT_VERIFIED", ma.patchcore?.detail) +
+        mCard("YOLO", ma.yolo?.assessment || "NOT_AVAILABLE", ma.yolo?.detail) +
+        mCard("OpenCV & Shape", ma.opencv?.assessment || "OK", ma.opencv?.detail);
     }
     if (window._switchResView) {
       window._switchResView("annotated");

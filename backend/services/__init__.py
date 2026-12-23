@@ -8,3 +8,4 @@ from .decision_engine import decision_engine
 from .training_service import training_service
 from .pdf_exporter import generate_inspection_pdf
 from .supabase_sync import supabase_sync
+from .ai_vision_judge import ai_vision_judge

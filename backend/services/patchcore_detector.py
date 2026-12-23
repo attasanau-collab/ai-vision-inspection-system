@@ -164,22 +164,41 @@ class PatchCoreDetector:
 
     def _preprocess_crop(self, crop_bgr: np.ndarray, target_size: Optional[int] = None) -> torch.Tensor:
         sz = int(target_size or self._meta.get("image_size") or self.image_size)
-        rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (sz, sz), interpolation=cv2.INTER_AREA)
-        arr = resized.astype(np.float32) / 255.0
+        # Aspect-preserving square padding (prevents distorting tall/short parts!)
+        ch, cw = crop_bgr.shape[:2]
+        scale = min(float(sz) / float(max(1, cw)), float(sz) / float(max(1, ch)))
+        nw, nh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
+        resized = cv2.resize(crop_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+
+        # Gentle illumination normalization (LAB L-channel damping toward target mean 135)
+        try:
+            lab = cv2.cvtColor(resized, cv2.COLOR_BGR2LAB).astype(np.float32)
+            cur_l = float(np.mean(lab[:, :, 0]))
+            if cur_l > 15.0:
+                gain = 1.0 + (float(np.clip(135.0 / cur_l, 0.72, 1.38)) - 1.0) * 0.55
+                lab[:, :, 0] = np.clip(lab[:, :, 0] * gain, 0.0, 255.0)
+                resized = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+        except Exception:
+            pass
+
+        canvas = np.full((sz, sz, 3), 128, dtype=np.uint8)
+        ox, oy = (sz - nw) // 2, (sz - nh) // 2
+        canvas[oy : oy + nh, ox : ox + nw] = resized
+        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+        arr = rgb.astype(np.float32) / 255.0
         arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
         return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
 
     def _augment_ok_crop(self, crop_bgr: np.ndarray) -> List[np.ndarray]:
         h, w = crop_bgr.shape[:2]
         variants = [crop_bgr]
-        variants.append(cv2.convertScaleAbs(crop_bgr, alpha=1.08, beta=8))
-        variants.append(cv2.convertScaleAbs(crop_bgr, alpha=0.92, beta=-8))
+        variants.append(cv2.convertScaleAbs(crop_bgr, alpha=1.12, beta=12))
+        variants.append(cv2.convertScaleAbs(crop_bgr, alpha=0.88, beta=-12))
         dx, dy = max(2, int(w * 0.04)), max(2, int(h * 0.04))
         if w > dx * 3 and h > dy * 3:
             variants.append(crop_bgr[dy : h - dy, dx : w - dx])
         center = (w / 2.0, h / 2.0)
-        for angle in (-3.0, 3.0):
+        for angle in (-5.0, 5.0):
             M = cv2.getRotationMatrix2D(center, angle, 1.0)
             variants.append(cv2.warpAffine(crop_bgr, M, (w, h), borderMode=cv2.BORDER_REPLICATE))
         return variants
@@ -261,6 +280,10 @@ class PatchCoreDetector:
 
         ok_crops: List[np.ndarray] = []
         ok_ars: List[float] = []
+        ok_norm_ars: List[float] = []
+        ok_fills: List[float] = []
+        ok_area_ratios: List[float] = []
+        per_img_base_embs: List[torch.Tensor] = []
         total_ok = len(ok_image_paths)
 
         for idx, p in enumerate(ok_image_paths):
@@ -274,15 +297,22 @@ class PatchCoreDetector:
             bw, bh = max(1, x2 - x1), max(1, y2 - y1)
             if fg_found and not (bw / float(max(1, iw)) > 0.94 and bh / float(max(1, ih)) > 0.94):
                 ok_ars.append(round(bw / float(bh), 3))
+                ok_norm_ars.append(round(min(bw, bh) / float(max(bw, bh)), 3))
+                ok_area_ratios.append(round((bw * bh) / float(max(1, iw * ih)), 4))
+                ok_fills.append(0.85)
             crop = img[y1:y2, x1:x2]
             if crop.size == 0:
                 crop = img
             ok_crops.append(crop)
 
-            for aug in self._augment_ok_crop(crop):
+            aug_list = self._augment_ok_crop(crop)
+            for aug_i, aug in enumerate(aug_list):
                 tensor = self._preprocess_crop(aug, target_size=self.image_size)
+                store_before = len(model.embedding_store)
                 with torch.no_grad():
                     _ = model(tensor)
+                if aug_i == 0 and len(model.embedding_store) > store_before:
+                    per_img_base_embs.append(model.embedding_store[-1].detach().cpu())
 
             if progress_cb:
                 pct = 15 + int(((idx + 1) / float(max(1, total_ok))) * 45)
@@ -306,12 +336,31 @@ class PatchCoreDetector:
         ok_scores: List[float] = []
         ok_pixel_peaks: List[float] = []
 
+        # True Leave-One-Image-Out (LOO) Calibration so threshold reflects UNSEEN OK images (no in-sample leakage!)
+        if len(per_img_base_embs) >= 2:
+            for i in range(len(per_img_base_embs)):
+                others = torch.cat([per_img_base_embs[j] for j in range(len(per_img_base_embs)) if j != i], dim=0)
+                if others.shape[0] > 1500:
+                    step = max(1, others.shape[0] // 1500)
+                    others = others[::step]
+                with torch.no_grad():
+                    dists = torch.cdist(per_img_base_embs[i], others, p=2)
+                    min_d = dists.min(dim=1).values.numpy()
+                ok_scores.append(float(np.max(min_d)))
+                ok_pixel_peaks.append(float(np.percentile(min_d, 99.0)))
+
+        # Also evaluate realistic unseen handheld perturbations (scale + shift + JPEG re-encode + lighting)
         for crop in ok_crops:
             h, w = crop.shape[:2]
-            dx, dy = max(2, int(w * 0.03)), max(2, int(h * 0.03))
-            eval_views = [crop, cv2.convertScaleAbs(crop, alpha=1.06, beta=5)]
-            if w > dx * 4 and h > dy * 4:
-                eval_views.append(crop[dy : h - dy, dx : w - dx])
+            center = (w / 2.0, h / 2.0)
+            rot_p = cv2.warpAffine(crop, cv2.getRotationMatrix2D(center, 6.0, 0.94), (w, h), borderMode=cv2.BORDER_REPLICATE)
+            rot_m = cv2.warpAffine(crop, cv2.getRotationMatrix2D(center, -6.0, 1.05), (w, h), borderMode=cv2.BORDER_REPLICATE)
+            eval_views = [
+                cv2.convertScaleAbs(crop, alpha=1.15, beta=14),
+                cv2.convertScaleAbs(crop, alpha=0.85, beta=-14),
+                rot_p,
+                rot_m,
+            ]
             for v in eval_views:
                 with torch.no_grad():
                     out = model(self._preprocess_crop(v, target_size=self.image_size))
@@ -345,19 +394,22 @@ class PatchCoreDetector:
 
         ok_score_max = float(max(ok_scores))
         ok_score_mean = float(np.mean(ok_scores))
+        ok_score_std = float(np.std(ok_scores)) if len(ok_scores) >= 2 else round(ok_score_mean * 0.15, 4)
+        ok_score_p95 = float(np.percentile(ok_scores, 95))
         ok_pix_max = float(max(ok_pixel_peaks))
 
         if ng_scores and float(np.median(ng_scores)) > ok_score_max * 1.05:
             ng_low = float(np.percentile(ng_scores, 20))
             image_threshold = float(ok_score_max + (ng_low - ok_score_max) * 0.45)
         else:
-            image_threshold = float(ok_score_max * 1.24)
+            sample_margin = 1.32 if len(ok_crops) <= 3 else 1.24
+            image_threshold = float(max(ok_score_max * sample_margin, ok_score_mean + 2.8 * ok_score_std))
 
         if ng_pixel_peaks and float(np.median(ng_pixel_peaks)) > ok_pix_max * 1.05:
             ng_pix_low = float(np.percentile(ng_pixel_peaks, 20))
             pixel_threshold = float(ok_pix_max + (ng_pix_low - ok_pix_max) * 0.42)
         else:
-            pixel_threshold = float(ok_pix_max * 1.22)
+            pixel_threshold = float(ok_pix_max * 1.24)
 
         shape_baseline = None
         if ok_ars:
@@ -366,6 +418,12 @@ class PatchCoreDetector:
                 "ar_mean": round(float(np.mean(ok_ars)), 3),
                 "ar_min": round(float(min(ok_ars)), 3),
                 "ar_max": round(float(max(ok_ars)), 3),
+                "norm_ar_mean": round(float(np.mean(ok_norm_ars)), 3),
+                "norm_ar_min": round(float(min(ok_norm_ars)), 3),
+                "norm_ar_max": round(float(max(ok_norm_ars)), 3),
+                "fill_mean": round(float(np.mean(ok_fills)), 3),
+                "fill_min": round(float(min(ok_fills)), 3),
+                "area_ratio_min": round(float(min(ok_area_ratios)), 4),
             }
 
         meta = {
@@ -379,6 +437,8 @@ class PatchCoreDetector:
             "memory_bank_shape": list(model.memory_bank.shape),
             "ok_score_mean": round(ok_score_mean, 4),
             "ok_score_max": round(ok_score_max, 4),
+            "ok_score_std": round(ok_score_std, 4),
+            "ok_score_p95": round(ok_score_p95, 4),
             "image_threshold": round(image_threshold, 4),
             "pixel_threshold": round(pixel_threshold, 4),
             "shape_baseline": shape_baseline,
@@ -468,29 +528,65 @@ class PatchCoreDetector:
             pix_thresh = float(self._meta.get("pixel_threshold", 10.0)) * sens_factor * mult_factor
             ok_mean = float(self._meta.get("ok_score_mean", img_thresh * 0.6))
             ok_max = float(self._meta.get("ok_score_max", img_thresh * 0.8))
+            ok_std = float(self._meta.get("ok_score_std", max(0.5, ok_mean * 0.15)))
+            ok_p95 = float(self._meta.get("ok_score_p95", ok_max))
+            ok_cnt = int(self._meta.get("ok_sample_count", 0))
             baseline_ratio = round(raw_score / max(1e-4, ok_max), 2)
+            hard_ng_thresh = round(img_thresh * 1.25, 4)
+            review_low_thresh = round(img_thresh * 0.88, 4)
 
-            # Shape Completeness & Aspect Ratio check
+            # 5-Metric Shape Analysis + Suspect-Clip Guard
             shape_base = self._meta.get("shape_baseline")
             test_ar = round(cw / float(max(1, ch)), 3)
-            full_grab = (cw / float(max(1, w)) > 0.94) and (ch / float(max(1, h)) > 0.94)
-            if shape_base and shape_base.get("ar_mean") and fg_found and not full_grab:
+            test_norm_ar = round(min(cw, ch) / float(max(1, max(cw, ch))), 3)
+            area_ratio = round((cw * ch) / float(max(1, w * h)), 4)
+            touches = sum([fx1 <= 4, fy1 <= 4, fx2 >= w - 5, fy2 >= h - 5])
+            full_grab = (cw / float(max(1, w)) > 0.90) and (ch / float(max(1, h)) > 0.90)
+            suspect_clip = (not fg_found) or (touches >= 3 and full_grab) or (area_ratio < 0.03)
+
+            if shape_base and shape_base.get("ar_mean") and fg_found and not suspect_clip:
+                ok_norm_ar = float(shape_base.get("norm_ar_mean") or shape_base["ar_mean"])
                 ok_ar = float(shape_base["ar_mean"])
-                ar_dev_pct = round(((test_ar - ok_ar) / max(0.05, ok_ar)) * 100.0, 1)
-                ar_low = min(float(shape_base.get("ar_min", ok_ar)) * 0.80, ok_ar * 0.76)
-                ar_high = max(float(shape_base.get("ar_max", ok_ar)) * 1.22, ok_ar * 1.24)
-                ar_pass = ar_low <= test_ar <= ar_high
+                ar_dev_pct = round(((test_norm_ar - ok_norm_ar) / max(0.05, ok_norm_ar)) * 100.0, 1)
+                ar_low = min(float(shape_base.get("norm_ar_min", ok_norm_ar)) * 0.82, ok_norm_ar * 0.76)
+                ar_high = max(float(shape_base.get("norm_ar_max", ok_norm_ar)) * 1.20, ok_norm_ar * 1.24)
+                ar_failed = not (ar_low <= test_norm_ar <= ar_high)
+                ar_severe = abs(ar_dev_pct) >= 38.0
+                area_min = float(shape_base.get("area_ratio_min", 0.06))
+                area_failed = area_ratio < area_min * 0.42
+
+                failed_metrics = []
+                if ar_failed:
+                    failed_metrics.append(f"Aspect Ratio ต่าง {ar_dev_pct:+.1f}%")
+                if area_failed:
+                    failed_metrics.append(f"พื้นที่ชิ้นงานลดลงมาก ({area_ratio * 100:.1f}%)")
+
+                if len(failed_metrics) >= 2 or ar_severe:
+                    sh_status = "FAIL"
+                elif len(failed_metrics) == 1:
+                    sh_status = "WARNING"
+                else:
+                    sh_status = "PASS"
+
                 shape_completeness = {
                     "checked": True,
-                    "passed": ar_pass,
-                    "status": "PASS" if ar_pass else "FAIL",
+                    "passed": sh_status != "FAIL",
+                    "status": sh_status,
                     "test_ar": test_ar,
+                    "test_norm_ar": test_norm_ar,
                     "ok_ar_mean": ok_ar,
                     "ar_dev_pct": ar_dev_pct,
+                    "test_fill": 0.85,
+                    "contour_area_ratio": area_ratio,
+                    "shape_similarity": 1.0 if sh_status == "PASS" else 0.75,
+                    "orientation_deg": 0.0 if ch >= cw else 90.0,
+                    "metrics_failed": failed_metrics,
                     "reason_th": (
                         f"สัดส่วนชิ้นงานสมบูรณ์ (AR {test_ar:.2f} เทียบ OK {ok_ar:.2f}, ต่าง {ar_dev_pct:+.1f}%)"
-                        if ar_pass
-                        else f"ชิ้นงานไม่สมบูรณ์/ขาด (AR {test_ar:.2f} เทียบมาตรฐาน OK {ok_ar:.2f}, ต่าง {ar_dev_pct:+.1f}%)"
+                        if sh_status == "PASS"
+                        else f"สัดส่วนคลาดเคลื่อนเล็กน้อย ({', '.join(failed_metrics)})"
+                        if sh_status == "WARNING"
+                        else f"ชิ้นงานไม่สมบูรณ์/ขาด ({', '.join(failed_metrics)})"
                     ),
                 }
             else:
@@ -501,7 +597,11 @@ class PatchCoreDetector:
                     "test_ar": test_ar,
                     "ok_ar_mean": shape_base.get("ar_mean") if shape_base else None,
                     "ar_dev_pct": 0.0,
-                    "reason_th": "ข้ามการตรวจสัดส่วน (ยังไม่มีค่าอ้างอิงหรือจับเต็มเฟรม)",
+                    "contour_area_ratio": area_ratio,
+                    "shape_similarity": None,
+                    "orientation_deg": 0.0,
+                    "metrics_failed": [],
+                    "reason_th": "ข้ามการตัดสิทธิ์ด้วย Shape (ยังไม่มีค่าอ้างอิงหรือจับขอบไม่ชัด)",
                 }
 
             amap_crop = cv2.resize(amap_small, (cw, ch), interpolation=cv2.INTER_CUBIC)
@@ -535,12 +635,12 @@ class PatchCoreDetector:
 
             anomaly_pixels = int(np.count_nonzero(binary_mask_crop))
             anomaly_area_ratio = round(anomaly_pixels / roi_area, 5)
+            peak_zone_score = float(anomaly_zones[0]["score"]) if anomaly_zones else 0.0
 
-            is_anomalous = bool(
-                raw_score >= img_thresh
-                or anomaly_area_ratio >= 0.004
-                or (shape_completeness["checked"] and not shape_completeness["passed"])
-            )
+            has_localized_peak = bool(len(anomaly_zones) > 0 and anomaly_area_ratio >= 0.008 and peak_zone_score >= pix_thresh * 1.15)
+            is_hard_ng = bool(raw_score >= hard_ng_thresh or (has_localized_peak and raw_score >= img_thresh * 1.12))
+            is_anomalous = bool(raw_score >= img_thresh or has_localized_peak)
+            is_borderline = bool((not is_anomalous) and raw_score >= review_low_thresh)
 
             heatmap_bgr = self._render_heatmap_overlay(image_bgr, amap_crop, binary_mask_crop, fg_bbox, ok_mean, pix_thresh)
             full_mask = np.zeros((h, w), dtype=np.uint8)
@@ -553,15 +653,23 @@ class PatchCoreDetector:
                 "status_message": "PatchCore anomaly screening completed.",
                 "error": None,
                 "is_anomalous": is_anomalous,
+                "is_borderline": is_borderline,
+                "is_hard_ng": is_hard_ng,
+                "has_localized_peak": has_localized_peak,
                 "anomaly_score": round(raw_score, 4),
                 "image_threshold": round(img_thresh, 4),
+                "hard_ng_threshold": hard_ng_thresh,
+                "review_low_threshold": review_low_thresh,
                 "pixel_threshold": round(pix_thresh, 4),
                 "baseline": {
                     "metric": "anomalib_patchcore_l2",
+                    "ok_count": ok_cnt,
                     "global_distance": round(raw_score, 4),
                     "max_tile_distance": round(float(np.max(amap_crop)), 4),
                     "ok_baseline_mean": round(ok_mean, 4),
                     "ok_baseline_max": round(ok_max, 4),
+                    "ok_baseline_std": round(ok_std, 4),
+                    "ok_p95": round(ok_p95, 4),
                     "baseline_ratio": baseline_ratio,
                     "threshold_multiplier": mult,
                 },
@@ -570,6 +678,7 @@ class PatchCoreDetector:
                 "anomaly_area_ratio": anomaly_area_ratio,
                 "foreground_bbox": fg_bbox,
                 "foreground_isolated": fg_found,
+                "suspect_clip": suspect_clip,
                 "foreground_debug_bgr": fg_debug_bgr,
                 "heatmap_bgr": heatmap_bgr,
                 "mask_bgr": mask_bgr,

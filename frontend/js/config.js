@@ -266,8 +266,21 @@ window.QCApp = (() => {
     return readLocal("qc_browser_model", null);
   }
 
-  async function cloudSaveBrowserModel(modelObj) {
-    writeLocal("qc_browser_model", modelObj);
+  async function cloudSaveBrowserModel(modelObj, productId = "GENERAL") {
+    const pid = (productId || modelObj?.product_id || "GENERAL").trim() || "GENERAL";
+    const existing = readLocal("qc_browser_model", null);
+    const productModels = existing && existing.product_models ? { ...existing.product_models } : {};
+    if (existing && !existing.product_models && existing.ok_tile_banks) {
+      productModels[existing.product_id || "GENERAL"] = existing;
+    }
+    productModels[pid] = { ...modelObj, product_id: pid };
+
+    const wrapped = {
+      ...modelObj,
+      product_id: pid,
+      product_models: productModels,
+    };
+    writeLocal("qc_browser_model", wrapped);
     try {
       await supabaseRequest("system_settings", "?on_conflict=setting_key", {
         method: "POST",
@@ -275,7 +288,7 @@ window.QCApp = (() => {
         body: JSON.stringify([
           {
             setting_key: "browser_vision_model",
-            setting_value: JSON.stringify(modelObj),
+            setting_value: JSON.stringify(wrapped),
             updated_at: new Date().toISOString(),
           },
         ]),
@@ -286,6 +299,31 @@ window.QCApp = (() => {
     }
   }
 
+  async function cloudSetPrimarySample(sampleId, productId = "GENERAL") {
+    const pid = (productId || "GENERAL").trim() || "GENERAL";
+    const list = readLocal("qc_cloud_training_samples", []);
+    for (const s of list) {
+      if ((s.product_id || "GENERAL").trim() === pid && String(s.sample_type || "OK").toUpperCase() === "OK") {
+        s.is_primary = String(s.id) === String(sampleId);
+        if (s.is_primary && !String(s.notes || "").includes("[PRIMARY]")) {
+          s.notes = `[PRIMARY] ${s.notes || ""}`.trim();
+        } else if (!s.is_primary && String(s.notes || "").includes("[PRIMARY]")) {
+          s.notes = String(s.notes).replace(/\[PRIMARY\]\s*/g, "").trim();
+        }
+      }
+    }
+    writeLocal("qc_cloud_training_samples", list);
+    try {
+      await supabaseRequest("training_samples", `?id=eq.${encodeURIComponent(sampleId)}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({ notes: "[PRIMARY] Primary Reference OK" }),
+      });
+    } catch {
+      // local cache already updated
+    }
+  }
+
   async function cloudListTrainingSamples() {
     try {
       const rows = await supabaseRequest("training_samples", "?select=*&order=id.desc");
@@ -293,6 +331,7 @@ window.QCApp = (() => {
         return rows.map((r) => ({
           ...r,
           image_url: r.image_data_url || r.image_url || "",
+          is_primary: Boolean(r.is_primary || String(r.notes || "").includes("[PRIMARY]")),
           annotations: Array.isArray(r.annotations) ? r.annotations : [],
         }));
       }
@@ -680,6 +719,7 @@ window.QCApp = (() => {
     cloudListTrainingSamples,
     cloudAddTrainingSample,
     cloudDeleteTrainingSample,
+    cloudSetPrimarySample,
     cloudListProducts,
     cloudSaveProduct,
     cloudDeleteProduct,
