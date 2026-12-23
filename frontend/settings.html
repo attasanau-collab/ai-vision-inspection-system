@@ -357,9 +357,9 @@
 
             <div class="grid-2">
               <div class="form-group">
-                <label class="form-label" for="set-patchcore-thresh">PatchCore Anomaly Threshold: <strong id="lbl-patchcore-thresh">0.45</strong></label>
-                <input id="set-patchcore-thresh" type="range" min="0.20" max="0.85" step="0.02" value="0.45" />
-                <span class="form-hint">ค่าสูงขึ้น = ลด False NG (ผ่อนปรนขึ้น) · ค่าต่ำลง = ตรวจละเอียดขึ้น (แนะนำ 0.42–0.55)</span>
+                <label class="form-label" for="set-patchcore-thresh">PatchCore Threshold Multiplier (× OK Baseline): <strong id="lbl-patchcore-thresh">1.25×</strong></label>
+                <input id="set-patchcore-thresh" type="range" min="0.85" max="2.00" step="0.05" value="1.25" />
+                <span class="form-hint">คูณจากค่า OK Baseline จริง (ไม่ clamp 0/1) · ค่าสูงขึ้น = ผ่อนปรนลด False NG, ค่าต่ำลง = เข้มงวดขึ้น (แนะนำ 1.20×–1.40×)</span>
               </div>
               <div class="form-group">
                 <label class="form-label" for="set-conf">YOLO Confidence Threshold: <strong id="lbl-conf">0.35</strong></label>

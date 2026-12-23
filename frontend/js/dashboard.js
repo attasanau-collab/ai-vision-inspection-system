@@ -40,7 +40,7 @@
       QCApp.cloudListInspections(),
       QCApp.cloudGetBrowserModel(),
     ]);
-    const ready = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
+    const ready = Boolean(model && (model.version === "patchcore-v4" || model.version === "patchcore-v3") && model.ok_tile_banks?.length);
 
     if (sourceBadge) {
       sourceBadge.textContent = ready ? "PatchCore AI + Supabase" : "Supabase Cloud";

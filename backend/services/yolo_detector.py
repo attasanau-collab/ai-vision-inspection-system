@@ -210,10 +210,14 @@ def draw_verdict_frame(
     decision: str = "REVIEW",
     score: Optional[float] = None,
     threshold: Optional[float] = None,
+    anomaly_zones: Optional[List[Dict[str, Any]]] = None,
+    completeness: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
     """
-    Draw a clean OK / NOK verdict bounding box around the foreground object
-    without fabricating YOLO defect class names.
+    Draw clean OK / NOK framing:
+      - OK: crisp Green frame around product with raw distance vs threshold
+      - NG: localized Red box(es) ONLY around the actual anomalous region(s) (or incomplete-shape indicator),
+            NEVER a lazy full-ROI red rectangle when localized regions exist!
     """
     annotated = image_bgr.copy()
     h, w = annotated.shape[:2]
@@ -225,28 +229,44 @@ def draw_verdict_frame(
     x1, y1 = max(2, min(w - 10, x1)), max(2, min(h - 10, y1))
     x2, y2 = max(x1 + 8, min(w - 2, x2)), max(y1 + 8, min(h - 2, y2))
 
-    d = str(decision or "REVIEW").upper()
-    if d == "OK":
-        color = (74, 163, 22)  # BGR green
-        tag = "OK"
-    elif d == "NG":
-        color = (38, 38, 220)  # BGR red
-        tag = "NOK"
-    else:
-        color = (6, 119, 217)  # BGR amber
-        tag = d
-
     scale = max(0.55, min(1.2, w / 900.0))
     thickness = max(2, int(round(3 * scale)))
-    cv2.rectangle(annotated, (x1, y1), (x2, y2), color, thickness)
-
-    label = f"{tag} · {score:.2f}" if score is not None else tag
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = max(0.52, 0.62 * scale)
-    (tw, th), _ = cv2.getTextSize(label, font, font_scale, 2)
-    ly = max(th + 12, y1)
-    cv2.rectangle(annotated, (x1, ly - th - 10), (min(w - 2, x1 + tw + 16), ly), color, -1)
-    cv2.putText(annotated, label, (x1 + 8, ly - 5), font, font_scale, (255, 255, 255), 2, cv2.LINE_AA)
+    font_scale = max(0.52, 0.60 * scale)
+
+    def _draw_box(box: List[int], color: Tuple[int, int, int], label: str) -> None:
+        bx1, by1, bx2, by2 = [int(v) for v in box]
+        bx1, by1 = max(2, min(w - 6, bx1)), max(2, min(h - 6, by1))
+        bx2, by2 = max(bx1 + 6, min(w - 2, bx2)), max(by1 + 6, min(h - 2, by2))
+        cv2.rectangle(annotated, (bx1, by1), (bx2, by2), color, thickness)
+        if label:
+            (tw, th), _ = cv2.getTextSize(label, font, font_scale, 2)
+            ly = max(th + 12, by1)
+            cv2.rectangle(annotated, (bx1, ly - th - 10), (min(w - 2, bx1 + tw + 16), ly), color, -1)
+            cv2.putText(annotated, label, (bx1 + 8, ly - 5), font, font_scale, (255, 255, 255), 2, cv2.LINE_AA)
+
+    d = str(decision or "REVIEW").upper()
+    if d == "OK":
+        lbl = f"OK · d={score:.2f} / th={threshold:.2f}" if (score is not None and threshold is not None) else (f"OK · d={score:.2f}" if score is not None else "OK")
+        _draw_box([x1, y1, x2, y2], (74, 163, 22), lbl)
+    elif d == "NG":
+        shape_failed = bool(completeness and completeness.get("status") == "FAIL")
+        # Draw subtle product boundary reference
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (38, 38, 220) if shape_failed else (139, 116, 100), max(1, thickness - 1))
+        if shape_failed:
+            lbl = f"NOK · Incomplete (AR {completeness.get('test_ar', 0):.2f} vs {completeness.get('ok_ar_mean', 0):.2f})"
+            _draw_box([x1, y1, x2, y2], (38, 38, 220), lbl)
+        if anomaly_zones:
+            for z in anomaly_zones[:3]:
+                zb = z.get("bbox")
+                zs = z.get("score")
+                if zb and len(zb) == 4:
+                    _draw_box(zb, (38, 38, 220), f"NOK · d={float(zs):.2f}" if zs is not None else "NOK")
+        elif not shape_failed:
+            lbl = f"NOK · d={score:.2f}" if score is not None else "NOK"
+            _draw_box([x1, y1, x2, y2], (38, 38, 220), lbl)
+    else:
+        _draw_box([x1, y1, x2, y2], (6, 119, 217), d)
     return annotated
 
 

@@ -207,13 +207,15 @@
     document.getElementById("meta-mat-wo").textContent = `${rec.material || "-"} / ${rec.work_order || "-"}`;
     const scoreVal = rec.score ?? (rec.opencv_analysis && rec.opencv_analysis.contract_score);
     const threshVal = rec.threshold ?? (rec.opencv_analysis && rec.opencv_analysis.contract_threshold);
+    const base = rec.baseline || (rec.opencv_analysis && rec.opencv_analysis.patchcore_baseline) || null;
+    const comp = rec.shape_completeness || (rec.opencv_analysis && rec.opencv_analysis.shape_completeness) || null;
     document.getElementById("meta-conf").textContent =
       scoreVal != null && threshVal != null
-        ? `Score ${Number(scoreVal).toFixed(3)} / ${Number(threshVal).toFixed(3)}`
+        ? `Raw ${Number(scoreVal).toFixed(3)} / th ${Number(threshVal).toFixed(3)}${base && base.baseline_ratio != null ? ` (${base.baseline_ratio}× base)` : ""}`
         : rec.avg_confidence > 0
-        ? `${(rec.avg_confidence * 100).toFixed(1)}%`
+        ? `Raw ${Number(rec.avg_confidence).toFixed(3)}`
         : "N/A";
-    document.getElementById("meta-counts").textContent = `YOLO NOK: ${rec.defect_count || 0} · OK: ${rec.ok_region_count || 0}`;
+    document.getElementById("meta-counts").textContent = `NOK: ${rec.defect_count || 0} · OK: ${rec.ok_region_count || 0}`;
 
     // Detections list
     const detList = document.getElementById("res-detections-list");
@@ -239,14 +241,23 @@
         .join("");
     }
 
-    // OpenCV Grid
+    // OpenCV & PatchCore Raw Distance / Baseline Grid
     const cv = rec.opencv_analysis || {};
     const q = cv.quality || {};
     const ed = cv.edge_detection || {};
     const seg = cv.segmentation || {};
+    const baseRows = base
+      ? `
+      <div class="kv-item"><div class="kv-k">OK Baseline (Mean / Max)</div><div class="kv-v tabular">${Number(base.ok_baseline_mean || 0).toFixed(3)} / ${Number(base.ok_baseline_max || 0).toFixed(3)}</div></div>
+      <div class="kv-item"><div class="kv-k">Global / Peak Tile Dist</div><div class="kv-v tabular">${Number(base.global_distance ?? scoreVal ?? 0).toFixed(3)} / ${Number(base.max_tile_distance ?? scoreVal ?? 0).toFixed(3)}</div></div>`
+      : "";
+    const compRow = comp
+      ? `<div class="kv-item"><div class="kv-k">Shape Completeness (AR)</div><div class="kv-v tabular">${QCApp.escapeHtml(comp.status || "-")} · AR ${comp.test_ar != null ? Number(comp.test_ar).toFixed(2) : "-"}${comp.ok_ar_mean != null ? ` vs OK ${Number(comp.ok_ar_mean).toFixed(2)} (${comp.ar_dev_pct > 0 ? "+" : ""}${comp.ar_dev_pct}%)` : ""}</div></div>`
+      : "";
     document.getElementById("res-opencv-grid").innerHTML = `
+      ${baseRows}
+      ${compRow}
       <div class="kv-item"><div class="kv-k">Resolution</div><div class="kv-v tabular">${cv.image_width || 0} × ${cv.image_height || 0} px</div></div>
-      <div class="kv-item"><div class="kv-k">Abnormal Surface Regions</div><div class="kv-v tabular">${cv.abnormal_region_count ?? 0} บริเวณ</div></div>
       <div class="kv-item"><div class="kv-k">Sharpness (Laplacian)</div><div class="kv-v tabular">${q.sharpness_score ?? "-"} ${q.is_blurry ? "(Blurry)" : "(Clear)"}</div></div>
       <div class="kv-item"><div class="kv-k">Brightness / Contrast</div><div class="kv-v tabular">${q.brightness_mean ?? "-"} / ${q.contrast_std ?? "-"}</div></div>
       <div class="kv-item"><div class="kv-k">Edge Density (Canny)</div><div class="kv-v tabular">${ed.edge_density !== undefined ? (ed.edge_density * 100).toFixed(2) + "%" : "-"}</div></div>

@@ -46,7 +46,7 @@
       QCApp.cloudGetBrowserModel(),
       QCApp.cloudListProducts(),
     ]);
-    const ready = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
+    const ready = Boolean(model && (model.version === "patchcore-v4" || model.version === "patchcore-v3") && model.ok_tile_banks?.length);
     const warnEl = document.getElementById("inspect-model-warning");
     if (!ready && warnEl) {
       warnEl.classList.remove("hidden");
@@ -472,8 +472,29 @@
     }
 
     document.getElementById("inline-model-used").textContent = res.model_used || "None (Not Ready)";
+    const base = res.baseline || (res.opencv_analysis && res.opencv_analysis.patchcore_baseline) || null;
+    const comp = res.shape_completeness || (res.opencv_analysis && res.opencv_analysis.shape_completeness) || null;
+
     document.getElementById("inline-score-threshold").textContent =
-      res.score != null && res.threshold != null ? `${Number(res.score).toFixed(3)} / ${Number(res.threshold).toFixed(3)}` : "N/A";
+      res.score != null && res.threshold != null
+        ? `${Number(res.score).toFixed(3)} / ${Number(res.threshold).toFixed(3)}${base && base.baseline_ratio != null ? ` (${base.baseline_ratio}× base)` : ""}`
+        : "N/A";
+    const baseEl = document.getElementById("inline-baseline");
+    if (baseEl) {
+      baseEl.textContent = base
+        ? `Mean ${Number(base.ok_baseline_mean || 0).toFixed(3)} · Max ${Number(base.ok_baseline_max || 0).toFixed(3)}`
+        : "N/A";
+    }
+    const compEl = document.getElementById("inline-completeness");
+    if (compEl) {
+      if (comp && comp.checked) {
+        compEl.textContent = `${comp.status} · AR ${Number(comp.test_ar).toFixed(2)} vs ${Number(comp.ok_ar_mean).toFixed(2)} (${comp.ar_dev_pct > 0 ? "+" : ""}${comp.ar_dev_pct}%)`;
+      } else if (comp && comp.test_ar != null) {
+        compEl.textContent = `AR ${Number(comp.test_ar).toFixed(2)} (${comp.status || "Info"})`;
+      } else {
+        compEl.textContent = "-";
+      }
+    }
     document.getElementById("inline-ok-nok").textContent = `NOK: ${res.defect_count || 0} · OK: ${res.ok_region_count || 0}`;
     document.getElementById("inline-time").textContent = `${res.processing_time_ms || 0} ms`;
 

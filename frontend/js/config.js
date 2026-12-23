@@ -27,7 +27,7 @@ window.QCApp = (() => {
     opencv_canny_high: "160",
     opencv_min_area: "120",
     opencv_anomaly_sensitivity: "0.55",
-    patchcore_threshold: "0.45",
+    patchcore_threshold: "1.25",
     camera_facing_mode: "environment",
     camera_resolution: "1280x720",
     default_defect_only_mode: "true",

@@ -531,13 +531,21 @@
     }
 
     const model = await QCApp.cloudGetBrowserModel();
-    const ready = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
+    const ready = Boolean(model && model.version === "patchcore-v4" && model.ok_tile_banks?.length);
+    const needsUpgrade = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
+    const cal = model?.calibration || {};
+    const sb = model?.shape_baseline;
+    const baseInfo = ready
+      ? ` · OK Baseline Max: ${cal.ok_global_max ?? "-"} · Threshold: ${cal.global_threshold ?? "-"}${sb ? ` · OK Aspect Ratio: ${sb.ar_mean}` : ""}`
+      : "";
     updateTrainingUI({
       status: "idle",
       yolo_ready: false,
       reference_ready: ready,
       message: ready
-        ? `AI MobileNet v2 PatchCore พร้อมใช้งานแล้ว (เรียนรู้จาก OK ${model.ok_count} รูป / NG ${model.ng_count} รูป) — ไปที่หน้า Inspect เพื่อถ่ายตรวจสินค้าได้เลย`
+        ? `AI MobileNet v2 PatchCore v4 พร้อมใช้งานแล้ว (OK ${model.ok_count} รูป / NG ${model.ng_count} รูป${baseInfo})`
+        : needsUpgrade
+        ? "พบโมเดลเวอร์ชันเก่า (patchcore-v3) — กดปุ่ม 'ให้ AI เรียนรู้เองอัตโนมัติ' 1 ครั้งเพื่ออัปเกรดเป็น v4 (คำนวณ Raw Distance + Aspect Ratio ไม่ clamp 0/1)"
         : "เพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 2–10 รูปด้านบน (ไม่ต้องลากกรอบเอง) แล้วกด 'ให้ AI เรียนรู้เองอัตโนมัติ'",
     });
   }
@@ -758,7 +766,7 @@
     if (pcThresh) {
       pcThresh.addEventListener("input", () => {
         const lbl = document.getElementById("lbl-patchcore-thresh");
-        if (lbl) lbl.textContent = Number(pcThresh.value).toFixed(2);
+        if (lbl) lbl.textContent = `${Number(pcThresh.value).toFixed(2)}×`;
       });
     }
     conf.addEventListener("input", () => (document.getElementById("lbl-conf").textContent = conf.value));
@@ -833,10 +841,11 @@
       if (document.getElementById("set-fg-iso-default")) document.getElementById("set-fg-iso-default").value = s.use_foreground_isolation || "true";
       document.getElementById("set-min-train").value = s.min_training_images || "10";
       if (document.getElementById("set-patchcore-thresh")) {
-        const ptVal = s.patchcore_threshold || "0.45";
-        document.getElementById("set-patchcore-thresh").value = ptVal;
+        const rawPt = Number(s.patchcore_threshold || 1.25);
+        const ptVal = rawPt >= 0.85 && rawPt <= 2.0 ? rawPt : 1.25;
+        document.getElementById("set-patchcore-thresh").value = ptVal.toFixed(2);
         const lbl = document.getElementById("lbl-patchcore-thresh");
-        if (lbl) lbl.textContent = Number(ptVal).toFixed(2);
+        if (lbl) lbl.textContent = `${ptVal.toFixed(2)}×`;
       }
       document.getElementById("set-conf").value = s.confidence_threshold || "0.35";
       document.getElementById("lbl-conf").textContent = s.confidence_threshold || "0.35";

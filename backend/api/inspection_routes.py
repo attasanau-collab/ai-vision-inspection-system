@@ -182,6 +182,8 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
         "model_ready": bool(record_row["model_ready"]),
         "score": contract_score,
         "threshold": contract_threshold,
+        "baseline": opencv_analysis.get("patchcore_baseline") if isinstance(opencv_analysis, dict) else None,
+        "shape_completeness": opencv_analysis.get("shape_completeness") if isinstance(opencv_analysis, dict) else None,
         "boxes": detections,
         "error": contract_error,
         "defect_count": record_row["defect_count"],
@@ -339,11 +341,13 @@ async def run_inspection(
         else {"model_ready": False, "model_name": "", "status_message": "YOLO not selected", "error": None, "boxes": [], "defect_count": 0, "ok_count": 0, "avg_confidence": 0.0, "max_confidence": 0.0}
     )
 
+    pc_thresh_mult = float(settings.get("patchcore_threshold", "1.25"))
     pc_res = (
         patchcore_detector.predict(
             image_bgr,
             sensitivity=sensitivity,
             use_foreground_isolation=fg_iso_enabled,
+            threshold_multiplier=pc_thresh_mult,
         )
         if run_patchcore
         else {
@@ -355,6 +359,9 @@ async def run_inspection(
             "anomaly_score": None,
             "image_threshold": None,
             "pixel_threshold": None,
+            "baseline": None,
+            "shape_completeness": None,
+            "anomaly_zones": [],
             "foreground_bbox": [0, 0, image_bgr.shape[1] - 1, image_bgr.shape[0] - 1],
             "foreground_isolated": False,
             "foreground_debug_bgr": render_foreground_debug(image_bgr, [0, 0, image_bgr.shape[1] - 1, image_bgr.shape[0] - 1], False, used_isolation=False),
@@ -413,6 +420,10 @@ async def run_inspection(
             "is_anomalous": pc_res["is_anomalous"],
             "foreground_bbox": pc_res["foreground_bbox"],
         }
+        if pc_res.get("baseline"):
+            opencv_result["patchcore_baseline"] = pc_res["baseline"]
+        if pc_res.get("shape_completeness"):
+            opencv_result["shape_completeness"] = pc_res["shape_completeness"]
 
     # Contract score & threshold reflect the actual screening/detection model that ran
     if pc_ready:
@@ -482,6 +493,8 @@ async def run_inspection(
             decision=decision,
             score=contract_score,
             threshold=contract_threshold,
+            anomaly_zones=pc_res.get("anomaly_zones"),
+            completeness=pc_res.get("shape_completeness"),
         )
     else:
         annotated_bgr = image_bgr.copy()

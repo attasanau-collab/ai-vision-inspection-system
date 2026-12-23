@@ -157,7 +157,7 @@ window.QCLayout = (() => {
     // Standalone Vercel + Supabase Cloud Mode (TF.js MobileNet v2 PatchCore ONLY counts as model_ready;
     // Advisory Groq/Gemini is supplementary only and NEVER counts as primary model readiness!)
     const model = await QCApp.cloudGetBrowserModel();
-    const localTrained = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
+    const localTrained = Boolean(model && (model.version === "patchcore-v4" || model.version === "patchcore-v3") && model.ok_tile_banks?.length);
 
     if (bDot) bDot.className = "status-dot online";
     if (bText) bText.textContent = "PatchCore + Supabase";

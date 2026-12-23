@@ -260,6 +260,7 @@ class PatchCoreDetector:
         model.embedding_store.clear()
 
         ok_crops: List[np.ndarray] = []
+        ok_ars: List[float] = []
         total_ok = len(ok_image_paths)
 
         for idx, p in enumerate(ok_image_paths):
@@ -267,8 +268,12 @@ class PatchCoreDetector:
             if img is None:
                 continue
             img, _ = strip_letterbox_borders(img)
-            bbox, _ = isolate_foreground_object(img)
+            ih, iw = img.shape[:2]
+            bbox, fg_found = isolate_foreground_object(img)
             x1, y1, x2, y2 = bbox
+            bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+            if fg_found and not (bw / float(max(1, iw)) > 0.94 and bh / float(max(1, ih)) > 0.94):
+                ok_ars.append(round(bw / float(bh), 3))
             crop = img[y1:y2, x1:x2]
             if crop.size == 0:
                 crop = img
@@ -354,6 +359,15 @@ class PatchCoreDetector:
         else:
             pixel_threshold = float(ok_pix_max * 1.22)
 
+        shape_baseline = None
+        if ok_ars:
+            shape_baseline = {
+                "sample_count": len(ok_ars),
+                "ar_mean": round(float(np.mean(ok_ars)), 3),
+                "ar_min": round(float(min(ok_ars)), 3),
+                "ar_max": round(float(max(ok_ars)), 3),
+            }
+
         meta = {
             "engine": "anomalib_patchcore",
             "anomalib_version": self._anomalib_version,
@@ -367,6 +381,7 @@ class PatchCoreDetector:
             "ok_score_max": round(ok_score_max, 4),
             "image_threshold": round(image_threshold, 4),
             "pixel_threshold": round(pixel_threshold, 4),
+            "shape_baseline": shape_baseline,
             "trained_at": utc_now_iso(),
         }
 
@@ -396,6 +411,7 @@ class PatchCoreDetector:
         image_bgr: np.ndarray,
         sensitivity: float = 0.55,
         use_foreground_isolation: bool = True,
+        threshold_multiplier: float = 1.25,
     ) -> Dict[str, Any]:
         h, w = image_bgr.shape[:2]
         if use_foreground_isolation:
@@ -416,6 +432,9 @@ class PatchCoreDetector:
                 "anomaly_score": None,
                 "image_threshold": None,
                 "pixel_threshold": None,
+                "baseline": None,
+                "shape_completeness": None,
+                "anomaly_zones": [],
                 "anomaly_area_ratio": 0.0,
                 "foreground_bbox": fg_bbox,
                 "foreground_isolated": fg_found,
@@ -442,10 +461,48 @@ class PatchCoreDetector:
             raw_score = float(output.pred_score.squeeze().cpu().item())
             amap_small = output.anomaly_map.squeeze().cpu().numpy().astype(np.float32)
 
+            mult = threshold_multiplier if 0.7 <= float(threshold_multiplier) <= 2.5 else 1.25
+            mult_factor = mult / 1.25
             sens_factor = float(np.clip(1.0 - (sensitivity - 0.55) * 0.45, 0.72, 1.32))
-            img_thresh = float(self._meta.get("image_threshold", 10.0)) * sens_factor
-            pix_thresh = float(self._meta.get("pixel_threshold", 10.0)) * sens_factor
+            img_thresh = float(self._meta.get("image_threshold", 10.0)) * sens_factor * mult_factor
+            pix_thresh = float(self._meta.get("pixel_threshold", 10.0)) * sens_factor * mult_factor
             ok_mean = float(self._meta.get("ok_score_mean", img_thresh * 0.6))
+            ok_max = float(self._meta.get("ok_score_max", img_thresh * 0.8))
+            baseline_ratio = round(raw_score / max(1e-4, ok_max), 2)
+
+            # Shape Completeness & Aspect Ratio check
+            shape_base = self._meta.get("shape_baseline")
+            test_ar = round(cw / float(max(1, ch)), 3)
+            full_grab = (cw / float(max(1, w)) > 0.94) and (ch / float(max(1, h)) > 0.94)
+            if shape_base and shape_base.get("ar_mean") and fg_found and not full_grab:
+                ok_ar = float(shape_base["ar_mean"])
+                ar_dev_pct = round(((test_ar - ok_ar) / max(0.05, ok_ar)) * 100.0, 1)
+                ar_low = min(float(shape_base.get("ar_min", ok_ar)) * 0.80, ok_ar * 0.76)
+                ar_high = max(float(shape_base.get("ar_max", ok_ar)) * 1.22, ok_ar * 1.24)
+                ar_pass = ar_low <= test_ar <= ar_high
+                shape_completeness = {
+                    "checked": True,
+                    "passed": ar_pass,
+                    "status": "PASS" if ar_pass else "FAIL",
+                    "test_ar": test_ar,
+                    "ok_ar_mean": ok_ar,
+                    "ar_dev_pct": ar_dev_pct,
+                    "reason_th": (
+                        f"สัดส่วนชิ้นงานสมบูรณ์ (AR {test_ar:.2f} เทียบ OK {ok_ar:.2f}, ต่าง {ar_dev_pct:+.1f}%)"
+                        if ar_pass
+                        else f"ชิ้นงานไม่สมบูรณ์/ขาด (AR {test_ar:.2f} เทียบมาตรฐาน OK {ok_ar:.2f}, ต่าง {ar_dev_pct:+.1f}%)"
+                    ),
+                }
+            else:
+                shape_completeness = {
+                    "checked": False,
+                    "passed": True,
+                    "status": "NOT_CALIBRATED" if not shape_base else "WARNING",
+                    "test_ar": test_ar,
+                    "ok_ar_mean": shape_base.get("ar_mean") if shape_base else None,
+                    "ar_dev_pct": 0.0,
+                    "reason_th": "ข้ามการตรวจสัดส่วน (ยังไม่มีค่าอ้างอิงหรือจับเต็มเฟรม)",
+                }
 
             amap_crop = cv2.resize(amap_small, (cw, ch), interpolation=cv2.INTER_CUBIC)
             pad_x = max(3, int(cw * 0.04))
@@ -458,11 +515,32 @@ class PatchCoreDetector:
             binary_mask_crop = cv2.morphologyEx(binary_mask_crop, cv2.MORPH_OPEN, k, iterations=1)
             binary_mask_crop = cv2.morphologyEx(binary_mask_crop, cv2.MORPH_CLOSE, k, iterations=2)
 
-            anomaly_pixels = int(np.count_nonzero(binary_mask_crop))
-            anomaly_area_ratio = round(anomaly_pixels / float(max(1, cw * ch)), 5)
+            # Extract localized anomalous regions (never boxing the full ROI!)
+            contours, _ = cv2.findContours(binary_mask_crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            anomaly_zones: List[Dict[str, Any]] = []
+            roi_area = float(max(1, cw * ch))
+            for cnt in contours:
+                area = float(cv2.contourArea(cnt))
+                if area < max(40.0, roi_area * 0.002) or area > roi_area * 0.60:
+                    continue
+                bx, by, bw_c, bh_c = cv2.boundingRect(cnt)
+                z_score = float(np.max(amap_crop[by : by + bh_c, bx : bx + bw_c]))
+                anomaly_zones.append({
+                    "bbox": [int(fx1 + bx), int(fy1 + by), int(fx1 + bx + bw_c), int(fy1 + by + bh_c)],
+                    "score": round(z_score, 4),
+                    "area_px": round(area, 1),
+                })
+            anomaly_zones.sort(key=lambda z: z["score"], reverse=True)
+            anomaly_zones = anomaly_zones[:3]
 
-            # Anomalous if image-level score crosses threshold OR meaningful pixel mask area crosses threshold
-            is_anomalous = bool(raw_score >= img_thresh or anomaly_area_ratio >= 0.004)
+            anomaly_pixels = int(np.count_nonzero(binary_mask_crop))
+            anomaly_area_ratio = round(anomaly_pixels / roi_area, 5)
+
+            is_anomalous = bool(
+                raw_score >= img_thresh
+                or anomaly_area_ratio >= 0.004
+                or (shape_completeness["checked"] and not shape_completeness["passed"])
+            )
 
             heatmap_bgr = self._render_heatmap_overlay(image_bgr, amap_crop, binary_mask_crop, fg_bbox, ok_mean, pix_thresh)
             full_mask = np.zeros((h, w), dtype=np.uint8)
@@ -478,6 +556,17 @@ class PatchCoreDetector:
                 "anomaly_score": round(raw_score, 4),
                 "image_threshold": round(img_thresh, 4),
                 "pixel_threshold": round(pix_thresh, 4),
+                "baseline": {
+                    "metric": "anomalib_patchcore_l2",
+                    "global_distance": round(raw_score, 4),
+                    "max_tile_distance": round(float(np.max(amap_crop)), 4),
+                    "ok_baseline_mean": round(ok_mean, 4),
+                    "ok_baseline_max": round(ok_max, 4),
+                    "baseline_ratio": baseline_ratio,
+                    "threshold_multiplier": mult,
+                },
+                "shape_completeness": shape_completeness,
+                "anomaly_zones": anomaly_zones,
                 "anomaly_area_ratio": anomaly_area_ratio,
                 "foreground_bbox": fg_bbox,
                 "foreground_isolated": fg_found,
@@ -496,6 +585,9 @@ class PatchCoreDetector:
                 "anomaly_score": None,
                 "image_threshold": None,
                 "pixel_threshold": None,
+                "baseline": None,
+                "shape_completeness": None,
+                "anomaly_zones": [],
                 "anomaly_area_ratio": 0.0,
                 "foreground_bbox": fg_bbox,
                 "foreground_isolated": fg_found,
