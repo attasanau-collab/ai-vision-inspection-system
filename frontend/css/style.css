@@ -86,14 +86,18 @@ img {
   display: none;
 }
 
+/* Refined Translucent Top Bar (Mobile + Desktop) */
 .mobile-brand-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 12px 16px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  gap: 12px;
+  height: 58px;
+  padding: 0 18px;
+  background: rgba(255, 255, 255, 0.92);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid #eaeef3;
   position: sticky;
   top: 0;
   z-index: 35;
@@ -102,15 +106,17 @@ img {
 .mobile-brand-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
+  min-width: 0;
 }
 
 .mobile-brand-icon {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: var(--blue);
-  color: #fff;
+  background: #eff6ff;
+  color: var(--blue);
+  border: 1px solid #dbeafe;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -118,20 +124,73 @@ img {
 }
 
 .mobile-brand-icon svg {
+  width: 17px;
+  height: 17px;
+  stroke-width: 2.1;
+}
+
+.mobile-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--blue);
+  font-size: 14px;
+  font-weight: 600;
+  padding: 6px 8px 6px 2px;
+  border-radius: 8px;
+}
+
+.mobile-back-btn svg {
   width: 18px;
   height: 18px;
 }
 
 .mobile-brand-title {
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 700;
+  letter-spacing: -0.02em;
   color: var(--text-primary);
-  line-height: 1.2;
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .mobile-brand-sub {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Minimal Hairline Status Pill in Top Bar */
+.topbar-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid #e2e8f0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.topbar-status-chip.is-ready {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #15803d;
+}
+
+.topbar-status-chip.is-warn {
+  border-color: #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
 }
 
 @media (max-width: 959px) {
@@ -178,8 +237,10 @@ img {
   bottom: 0;
   height: calc(var(--bottom-nav-height) + env(safe-area-inset-bottom, 0px));
   padding-bottom: env(safe-area-inset-bottom, 0px);
-  background: var(--surface);
-  border-top: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.95);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border-top: 1px solid #eaeef3;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   z-index: 40;
@@ -190,10 +251,10 @@ img {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   font-size: 11px;
   font-weight: 600;
-  color: var(--text-muted);
+  color: #8c96a5;
   transition: color 0.15s ease;
 }
 
@@ -201,11 +262,15 @@ img {
 .mobile-bottom-nav a svg {
   width: 21px;
   height: 21px;
-  stroke-width: 2;
+  stroke-width: 1.9;
 }
 
 .mobile-bottom-nav a.active {
   color: var(--blue);
+}
+
+.mobile-bottom-nav a.active svg {
+  stroke-width: 2.3;
 }
 
 /* Desktop Sidebar Breakpoint */
@@ -214,9 +279,17 @@ img {
     flex-direction: row;
   }
 
-  .mobile-bottom-nav,
-  .mobile-brand-bar {
+  .mobile-bottom-nav {
     display: none;
+  }
+
+  .mobile-brand-bar {
+    position: fixed;
+    top: 0;
+    left: var(--sidebar-width);
+    right: 0;
+    height: 62px;
+    padding: 0 28px;
   }
 
   .desktop-sidebar {
@@ -228,7 +301,7 @@ img {
     bottom: 0;
     width: var(--sidebar-width);
     background: var(--surface);
-    border-right: 1px solid var(--border);
+    border-right: 1px solid #eaeef3;
     padding: 20px 14px;
     z-index: 40;
   }
@@ -237,28 +310,35 @@ img {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 4px 10px 18px;
-    border-bottom: 1px solid var(--border);
+    padding: 2px 10px 18px;
+    border-bottom: 1px solid #eaeef3;
     margin-bottom: 16px;
   }
 
   .sidebar-brand-icon {
-    width: 36px;
-    height: 36px;
+    width: 34px;
+    height: 34px;
     border-radius: 10px;
-    background: var(--blue);
-    color: #fff;
+    background: #eff6ff;
+    border: 1px solid #dbeafe;
+    color: var(--blue);
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
   }
 
+  .sidebar-brand-icon svg {
+    width: 18px;
+    height: 18px;
+  }
+
   .sidebar-brand-title {
-    font-size: 14px;
+    font-size: 14.5px;
     font-weight: 700;
+    letter-spacing: -0.01em;
     color: var(--text-primary);
-    line-height: 1.25;
+    line-height: 1.2;
   }
 
   .sidebar-brand-sub {
@@ -302,7 +382,7 @@ img {
   }
 
   .sidebar-footer {
-    border-top: 1px solid var(--border);
+    border-top: 1px solid #eaeef3;
     padding-top: 14px;
     font-size: 12px;
     color: var(--text-muted);
@@ -313,7 +393,7 @@ img {
 
   .main-area {
     margin-left: var(--sidebar-width);
-    padding: 24px 28px 40px;
+    padding: 84px 28px 40px;
     max-width: calc(100% - var(--sidebar-width));
   }
 }
@@ -815,26 +895,31 @@ img {
   margin-top: 2px;
 }
 
-/* ---------- Segmented Tabs & Filter Chips ---------- */
+/* ---------- Segmented Tabs (Clean iOS / Modern Business Pill Control) ---------- */
 .tabs-bar {
   display: flex;
-  gap: 6px;
+  gap: 4px;
   overflow-x: auto;
   padding: 4px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  background: #ebeef3;
+  border: none;
+  border-radius: 12px;
   margin-bottom: 14px;
+  scrollbar-width: none;
+}
+
+.tabs-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .tab-btn {
   flex: 1;
   min-width: max-content;
-  padding: 9px 14px;
+  padding: 8px 13px;
   border: none;
   border-radius: 9px;
   background: transparent;
-  color: var(--text-secondary);
+  color: #5b6573;
   font-family: inherit;
   font-size: 13px;
   font-weight: 600;
@@ -843,11 +928,18 @@ img {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tab-btn svg {
+  width: 15px;
+  height: 15px;
 }
 
 .tab-btn.active {
-  background: var(--blue);
-  color: #fff;
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
 .filter-chips {

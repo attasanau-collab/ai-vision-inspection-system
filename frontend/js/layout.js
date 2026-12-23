@@ -23,23 +23,41 @@ window.QCLayout = (() => {
     const navActiveKey = activeKey === "result" ? "history" : activeKey;
     const meta = PAGE_META[activeKey] || PAGE_META.home;
 
-    // Clean sticky Mobile Top Bar showing the current page name, icon & live model pill
+    // Clean sticky Top Bar (shows on both mobile & desktop with minimal hairline status chip)
     const appShell = document.querySelector(".app-shell");
     if (appShell && !document.getElementById("mobile-brand-bar")) {
       const bar = document.createElement("div");
       bar.id = "mobile-brand-bar";
       bar.className = "mobile-brand-bar";
-      bar.innerHTML = `
+      const leftHtml =
+        activeKey === "result"
+          ? `
+        <div class="mobile-brand-left">
+          <a href="history.html" class="mobile-back-btn">
+            <i data-lucide="chevron-left"></i>
+            <span>History</span>
+          </a>
+          <div style="border-left:1px solid var(--border);padding-left:10px;">
+            <div class="mobile-brand-title">${meta.title}</div>
+          </div>
+        </div>`
+          : `
         <div class="mobile-brand-left">
           <div class="mobile-brand-icon">
             <i data-lucide="${meta.icon}"></i>
           </div>
-          <div>
+          <div style="min-width:0;">
             <div class="mobile-brand-title">${meta.title}</div>
             <div class="mobile-brand-sub">${meta.sub}</div>
           </div>
-        </div>
-        <span id="mobile-brand-pill" class="badge badge-neutral">Checking...</span>
+        </div>`;
+
+      bar.innerHTML = `
+        ${leftHtml}
+        <span id="mobile-brand-pill" class="topbar-status-chip is-warn">
+          <span class="status-dot warn"></span>
+          <span>Loading</span>
+        </span>
       `;
       appShell.insertBefore(bar, appShell.firstChild);
     }
@@ -103,13 +121,15 @@ window.QCLayout = (() => {
     const mText = document.getElementById("sb-model-text");
     const headerPill = document.getElementById("header-status-pill");
     const mobilePill = document.getElementById("mobile-brand-pill");
-    const syncPills = (cls, html) => {
+    const syncPills = (isReady, text) => {
+      const dotCls = isReady ? "online" : "warn";
+      const html = `<span class="status-dot ${dotCls}"></span><span>${text}</span>`;
       if (headerPill) {
-        headerPill.className = cls;
+        headerPill.className = `topbar-status-chip ${isReady ? "is-ready" : "is-warn"}`;
         headerPill.innerHTML = html;
       }
       if (mobilePill) {
-        mobilePill.className = cls;
+        mobilePill.className = `topbar-status-chip ${isReady ? "is-ready" : "is-warn"}`;
         mobilePill.innerHTML = html;
       }
     };
@@ -122,17 +142,12 @@ window.QCLayout = (() => {
         if (mDot) mDot.className = st.model_ready ? "status-dot online" : "status-dot warn";
         if (mText) {
           mText.textContent = st.patchcore_ready
-            ? `PatchCore wide_resnet50_2`
+            ? "PatchCore wide_resnet50_2"
             : st.yolo_ready
             ? `Model: ${st.active_model}`
             : "Model: Not Trained";
         }
-        syncPills(
-          `badge ${st.model_ready ? "badge-ok" : "badge-review"}`,
-          `<span class="status-dot ${st.model_ready ? "online" : "warn"}"></span>${
-            st.patchcore_ready ? "PatchCore Ready" : st.model_ready ? "Model Ready" : "Train PatchCore"
-          }`
-        );
+        syncPills(Boolean(st.model_ready), st.patchcore_ready ? "PatchCore" : st.model_ready ? "Ready" : "Standby");
         return { mode: "python", ...st };
       } catch {
         // fall through to Supabase Cloud mode
@@ -149,21 +164,16 @@ window.QCLayout = (() => {
     const ready = Boolean(groqReady || localTrained);
 
     if (bDot) bDot.className = "status-dot online";
-    if (bText) bText.textContent = groqReady ? "Groq AI Vision + Supabase" : "MobileNet AI + Supabase";
+    if (bText) bText.textContent = groqReady ? "Groq AI Vision + Supabase" : "PatchCore + Supabase";
     if (mDot) mDot.className = ready ? "status-dot online" : "status-dot warn";
     if (mText) {
       mText.textContent = groqReady
-        ? "Auto AI Vision (No Train)"
+        ? "Auto AI Vision"
         : localTrained
-        ? `PatchCore AI (OK ${model.ok_count} / NG ${model.ng_count})`
-        : "Auto-Train Ready";
+        ? `PatchCore (OK ${model.ok_count} / NG ${model.ng_count})`
+        : "Standby · Ready to Train";
     }
-    syncPills(
-      `badge ${ready ? "badge-ok" : "badge-review"}`,
-      `<span class="status-dot ${ready ? "online" : "warn"}"></span>${
-        groqReady ? "AI Vision Ready" : localTrained ? "AI Model Ready" : "Ready to Train"
-      }`
-    );
+    syncPills(ready, groqReady ? "AI Ready" : localTrained ? "Ready" : "Standby");
     return { mode: "supabase", model_ready: ready, model };
   }
 
