@@ -22,13 +22,17 @@
     const switchView = (mode) => {
       document.getElementById("btn-view-annotated").classList.toggle("active", mode === "annotated");
       document.getElementById("btn-view-heatmap")?.classList.toggle("active", mode === "heatmap");
+      document.getElementById("btn-view-fgdebug")?.classList.toggle("active", mode === "fgdebug");
       document.getElementById("btn-view-original").classList.toggle("active", mode === "original");
       document.getElementById("res-img-annotated").classList.toggle("hidden", mode !== "annotated");
       document.getElementById("res-img-heatmap")?.classList.toggle("hidden", mode !== "heatmap");
+      document.getElementById("res-img-fgdebug")?.classList.toggle("hidden", mode !== "fgdebug");
       document.getElementById("res-img-original").classList.toggle("hidden", mode !== "original");
     };
+    window._switchResView = switchView;
     document.getElementById("btn-view-annotated").addEventListener("click", () => switchView("annotated"));
     document.getElementById("btn-view-heatmap")?.addEventListener("click", () => switchView("heatmap"));
+    document.getElementById("btn-view-fgdebug")?.addEventListener("click", () => switchView("fgdebug"));
     document.getElementById("btn-view-original").addEventListener("click", () => switchView("original"));
 
     document.getElementById("btn-export-pdf").addEventListener("click", () => {
@@ -93,13 +97,24 @@
     const annImg = document.getElementById("res-img-annotated");
     const heatImg = document.getElementById("res-img-heatmap");
     const heatTab = document.getElementById("btn-view-heatmap");
+    const fgImg = document.getElementById("res-img-fgdebug");
+    const fgTab = document.getElementById("btn-view-fgdebug");
     const origImg = document.getElementById("res-img-original");
     if (rec.annotated_image_url) annImg.src = QCApp.mediaUrl(rec.annotated_image_url);
     if (rec.original_image_url) origImg.src = QCApp.mediaUrl(rec.original_image_url);
-    const heatUrl = rec.heatmap_image_url || (rec.opencv_analysis && rec.opencv_analysis.heatmap_image_url) || "";
+    const heatUrl = rec.heatmap_url || rec.heatmap_image_url || (rec.opencv_analysis && rec.opencv_analysis.heatmap_image_url) || "";
+    const fgUrl = rec.foreground_debug_url || (rec.opencv_analysis && rec.opencv_analysis.foreground_debug_url) || "";
     if (heatImg && heatTab && heatUrl) {
       heatImg.src = QCApp.mediaUrl(heatUrl);
       heatTab.classList.remove("hidden");
+    }
+    if (fgImg && fgTab && fgUrl) {
+      fgImg.src = QCApp.mediaUrl(fgUrl);
+      fgTab.classList.remove("hidden");
+    }
+    const boxes = rec.boxes || rec.detections || [];
+    if (boxes.length === 0 && heatUrl && window._switchResView) {
+      window._switchResView("heatmap");
     }
 
     // Multi-angle strip
@@ -118,9 +133,15 @@
     document.getElementById("meta-part-number").textContent = rec.part_number || "-";
     document.getElementById("meta-product-name").textContent = rec.product_name || "-";
     document.getElementById("meta-mat-wo").textContent = `${rec.material || "-"} / ${rec.work_order || "-"}`;
+    const scoreVal = rec.score ?? (rec.opencv_analysis && rec.opencv_analysis.contract_score);
+    const threshVal = rec.threshold ?? (rec.opencv_analysis && rec.opencv_analysis.contract_threshold);
     document.getElementById("meta-conf").textContent =
-      rec.avg_confidence > 0 ? `${(rec.avg_confidence * 100).toFixed(1)}%` : "N/A";
-    document.getElementById("meta-counts").textContent = `OK: ${rec.ok_region_count || 0} · NOK: ${rec.defect_count || 0}`;
+      scoreVal != null && threshVal != null
+        ? `Score ${Number(scoreVal).toFixed(3)} / ${Number(threshVal).toFixed(3)}`
+        : rec.avg_confidence > 0
+        ? `${(rec.avg_confidence * 100).toFixed(1)}%`
+        : "N/A";
+    document.getElementById("meta-counts").textContent = `YOLO NOK: ${rec.defect_count || 0} · OK: ${rec.ok_region_count || 0}`;
 
     // Detections list
     const detList = document.getElementById("res-detections-list");

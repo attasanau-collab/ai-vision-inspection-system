@@ -766,7 +766,11 @@
         .filter(Boolean);
 
       const settings = {
+        inspection_mode: document.getElementById("set-inspection-mode")?.value || "auto",
         active_model: document.getElementById("set-active-model").value,
+        yolo_imgsz: document.getElementById("set-yolo-imgsz")?.value || "640",
+        patchcore_imgsz: document.getElementById("set-patchcore-imgsz")?.value || "256",
+        use_foreground_isolation: document.getElementById("set-fg-iso-default")?.value || "true",
         min_training_images: document.getElementById("set-min-train").value,
         confidence_threshold: conf.value,
         iou_threshold: iou.value,
@@ -814,7 +818,11 @@
           modelSel.appendChild(opt);
         }
       });
+      if (document.getElementById("set-inspection-mode")) document.getElementById("set-inspection-mode").value = s.inspection_mode || "auto";
       modelSel.value = s.active_model || "best.pt";
+      if (document.getElementById("set-yolo-imgsz")) document.getElementById("set-yolo-imgsz").value = s.yolo_imgsz || "640";
+      if (document.getElementById("set-patchcore-imgsz")) document.getElementById("set-patchcore-imgsz").value = s.patchcore_imgsz || "256";
+      if (document.getElementById("set-fg-iso-default")) document.getElementById("set-fg-iso-default").value = s.use_foreground_isolation || "true";
       document.getElementById("set-min-train").value = s.min_training_images || "10";
       document.getElementById("set-conf").value = s.confidence_threshold || "0.35";
       document.getElementById("lbl-conf").textContent = s.confidence_threshold || "0.35";

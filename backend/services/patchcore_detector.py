@@ -1,15 +1,13 @@
 """
-Primary Industrial Visual Anomaly Detector:
-  PatchCore (wide_resnet50_2 backbone on Anomalib)
+Anomaly Screening Detector: PatchCore (wide_resnet50_2 on Anomalib).
 
-Features:
-  - Uses official anomalib.models.image.patchcore.torch_model.PatchcoreModel
-    with backbone="wide_resnet50_2", layers=("layer2", "layer3"), K-Center Greedy Coreset subsampling
-  - Scale-Invariant Foreground Object Isolation: crops ONLY the main foreground object in front of
-    the mobile camera (rejecting floor tiles, grout lines, tables, and shadows) before PatchCore inference
-  - Zero manual bounding-box drawing required: trains directly from normal (OK) product photos
-    (and optionally auto-calibrates thresholds with NG photos if provided)
-  - Produces pixel-level Anomaly Heatmap + crisp Green (OK) and Red (NOK) bounding boxes
+Strict Role Contract:
+  - Performs ANOMALY SCREENING ONLY:
+      Returns real `anomaly_score`, `threshold` (`image_threshold`, `pixel_threshold`),
+      `is_anomalous`, `anomaly_area_ratio`, `heatmap_bgr`, `mask_bgr`, and `foreground_debug_bgr`.
+  - NEVER converts a heatmap into hardcoded defect class boxes (e.g. fake "Surface Defect")
+    and NEVER invents synthetic box confidence scores!
+  - Respects configured `image_size` (default 256) and `use_foreground_isolation` toggle.
 """
 
 from __future__ import annotations
@@ -24,10 +22,10 @@ import numpy as np
 import torch
 
 from backend.database import WEIGHTS_DIR, utc_now_iso
+from .preprocessing import render_foreground_debug, strip_letterbox_borders
 
 logger = logging.getLogger(__name__)
 
-# Suppress noisy upstream deprecation warnings from timm/anomalib internals
 warnings.filterwarnings("ignore", category=FutureWarning, module="timm")
 warnings.filterwarnings("ignore", category=FutureWarning, module="anomalib")
 
@@ -40,7 +38,7 @@ def isolate_foreground_object(image_bgr: np.ndarray) -> Tuple[List[int], bool]:
     """
     Isolate the single main foreground object in front of the camera so:
       1) Varying mobile phone distances (near/far) normalize to the same object scale
-      2) Background surfaces (floor tiles, grout seams, tables) are NEVER inspected as defects
+      2) Background surfaces (floor tiles, grout seams, tables) are excluded from anomaly screening
     Returns ([x1, y1, x2, y2], found_bool).
     """
     h, w = image_bgr.shape[:2]
@@ -49,7 +47,6 @@ def isolate_foreground_object(image_bgr: np.ndarray) -> Tuple[List[int], bool]:
     sw, sh = max(48, int(w * scale)), max(48, int(h * scale))
     small = cv2.resize(image_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
 
-    # Robust background estimation using MEDIAN of 4 border strips (immune to floor tile grout lines)
     mx, my = max(6, int(sw * 0.08)), max(6, int(sh * 0.08))
     border_pixels = np.concatenate([
         small[:my, :, :].reshape(-1, 3),
@@ -63,7 +60,6 @@ def isolate_foreground_object(image_bgr: np.ndarray) -> Tuple[List[int], bool]:
     bg_p85 = float(np.percentile(bg_dists, 85))
     color_thresh = max(28.0, bg_p85 * 1.45)
 
-    # Lab color distance + saturation difference + interior Sobel edges
     rgb_f = small.astype(np.float32)
     dist_map = np.linalg.norm(rgb_f - bg_median, axis=2)
 
@@ -74,19 +70,17 @@ def isolate_foreground_object(image_bgr: np.ndarray) -> Tuple[List[int], bool]:
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 55, 150)
 
-    # Center weight map to exclude thin edge-of-frame artifacts
     yy, xx = np.mgrid[0:sh, 0:sw]
     center_dist = np.hypot((xx - sw * 0.5) / (sw * 0.5), (yy - sh * 0.5) / (sh * 0.5))
 
     fg = ((dist_map > color_thresh) | (sat_diff > 34) | ((edges > 0) & (center_dist < 0.82))).astype(np.uint8) * 255
 
-    # Erase thin floor tile seams / grout lines with morphological opening, then close interior gaps
     k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, k_open, iterations=1)
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, k_close, iterations=2)
 
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
     best_bbox = None
     best_score = 0.0
     img_area = float(sw * sh)
@@ -108,19 +102,17 @@ def isolate_foreground_object(image_bgr: np.ndarray) -> Tuple[List[int], bool]:
             best_bbox = [bx, by, bx + bw, by + bh]
 
     if best_bbox is None:
-        # Safe central 72% inspection ROI when object fills the whole frame
         x1, y1 = int(w * 0.14), int(h * 0.14)
         x2, y2 = int(w * 0.86), int(h * 0.86)
         return [x1, y1, x2, y2], False
 
-    # Map back to original image pixels with small 3% breathing padding
     inv = 1.0 / scale
     x1 = int(best_bbox[0] * inv)
     y1 = int(best_bbox[1] * inv)
     x2 = int(best_bbox[2] * inv)
     y2 = int(best_bbox[3] * inv)
-    pad_x = int((x2 - x1) * 0.03)
-    pad_y = int((y2 - y1) * 0.03)
+    pad_x = int((x2 - x1) * 0.04)
+    pad_y = int((y2 - y1) * 0.04)
     x1 = max(0, x1 - pad_x)
     y1 = max(0, y1 - pad_y)
     x2 = min(w - 1, x2 + pad_x)
@@ -129,7 +121,7 @@ def isolate_foreground_object(image_bgr: np.ndarray) -> Tuple[List[int], bool]:
 
 
 class PatchCoreDetector:
-    """Primary Anomaly Detection Engine built on Anomalib PatchCore (wide_resnet50_2)."""
+    """Anomaly Screening Engine built on Anomalib PatchCore (wide_resnet50_2)."""
 
     def __init__(self) -> None:
         self.backbone = "wide_resnet50_2"
@@ -170,31 +162,26 @@ class PatchCoreDetector:
         )
         return model.to(self.device)
 
-    def _preprocess_crop(self, crop_bgr: np.ndarray) -> torch.Tensor:
+    def _preprocess_crop(self, crop_bgr: np.ndarray, target_size: Optional[int] = None) -> torch.Tensor:
+        sz = int(target_size or self._meta.get("image_size") or self.image_size)
         rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (self.image_size, self.image_size), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(rgb, (sz, sz), interpolation=cv2.INTER_AREA)
         arr = resized.astype(np.float32) / 255.0
         arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
-        tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
-        return tensor
+        return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
 
     def _augment_ok_crop(self, crop_bgr: np.ndarray) -> List[np.ndarray]:
-        """Generate mild phone-handheld variations (slight brightness/zoom/tilt) for robust OK memory bank."""
         h, w = crop_bgr.shape[:2]
         variants = [crop_bgr]
-        # Slight brightness shifts
         variants.append(cv2.convertScaleAbs(crop_bgr, alpha=1.08, beta=8))
         variants.append(cv2.convertScaleAbs(crop_bgr, alpha=0.92, beta=-8))
-        # Slight 4% zoom-in crop
         dx, dy = max(2, int(w * 0.04)), max(2, int(h * 0.04))
         if w > dx * 3 and h > dy * 3:
             variants.append(crop_bgr[dy : h - dy, dx : w - dx])
-        # Slight +-3 degree handheld tilt
         center = (w / 2.0, h / 2.0)
         for angle in (-3.0, 3.0):
             M = cv2.getRotationMatrix2D(center, angle, 1.0)
-            rot = cv2.warpAffine(crop_bgr, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
-            variants.append(rot)
+            variants.append(cv2.warpAffine(crop_bgr, M, (w, h), borderMode=cv2.BORDER_REPLICATE))
         return variants
 
     def is_ready(self) -> Tuple[bool, str]:
@@ -238,22 +225,25 @@ class PatchCoreDetector:
         return {
             "ready": ready,
             "message": msg,
+            "role": "anomaly_screening",
             "anomalib_version": self._anomalib_version,
             "backbone": self.backbone,
             "layers": list(self.layers),
+            "image_size": int(self._meta.get("image_size", self.image_size)),
             "device": str(self.device),
             "checkpoint": PATCHCORE_CKPT_PATH.name if PATCHCORE_CKPT_PATH.exists() else "",
             "meta": self._meta,
         }
 
     # ------------------------------------------------------------------
-    # TRAIN PatchCore (wide_resnet50_2 on Anomalib) — Zero Box Drawing!
+    # TRAIN PatchCore (wide_resnet50_2 on Anomalib)
     # ------------------------------------------------------------------
     def train(
         self,
         ok_image_paths: List[str],
         ng_image_paths: Optional[List[str]] = None,
         coreset_sampling_ratio: float = 0.12,
+        image_size: int = 256,
         progress_cb: Optional[Callable[[int, str], None]] = None,
     ) -> Dict[str, Any]:
         if not self.anomalib_available:
@@ -261,6 +251,7 @@ class PatchCoreDetector:
         if len(ok_image_paths) < 1:
             raise ValueError("ต้องมีภาพสินค้าปกติ (OK) อย่างน้อย 1 ภาพสำหรับเทรน PatchCore")
 
+        self.image_size = int(image_size)
         if progress_cb:
             progress_cb(12, f"กำลังโหลด PatchCore ({self.backbone}) บน Anomalib {self._anomalib_version}...")
 
@@ -275,6 +266,7 @@ class PatchCoreDetector:
             img = cv2.imread(str(p))
             if img is None:
                 continue
+            img, _ = strip_letterbox_borders(img)
             bbox, _ = isolate_foreground_object(img)
             x1, y1, x2, y2 = bbox
             crop = img[y1:y2, x1:x2]
@@ -283,7 +275,7 @@ class PatchCoreDetector:
             ok_crops.append(crop)
 
             for aug in self._augment_ok_crop(crop):
-                tensor = self._preprocess_crop(aug)
+                tensor = self._preprocess_crop(aug, target_size=self.image_size)
                 with torch.no_grad():
                     _ = model(tensor)
 
@@ -297,13 +289,11 @@ class PatchCoreDetector:
         if progress_cb:
             progress_cb(65, "กำลังทำ K-Center Greedy Coreset Subsampling สร้าง Memory Bank...")
 
-        # Adjust sampling ratio so coreset stays fast on CPU (~1500-4000 memory vectors)
         total_vecs = sum(t.shape[0] for t in model.embedding_store)
         effective_ratio = min(coreset_sampling_ratio, max(0.05, 2200.0 / float(max(1, total_vecs))))
         with torch.no_grad():
             model.subsample_embedding(sampling_ratio=effective_ratio)
 
-        # Auto-Calibrate Image & Pixel Thresholds using OK images (+ optional NG images!)
         if progress_cb:
             progress_cb(80, "กำลังคำนวณเกณฑ์ Threshold อัตโนมัติ (Auto-Calibration)...")
 
@@ -312,7 +302,6 @@ class PatchCoreDetector:
         ok_pixel_peaks: List[float] = []
 
         for crop in ok_crops:
-            # Score slightly perturbed OK views (mild 3% shift / brightness) so threshold reflects real handheld OK variance!
             h, w = crop.shape[:2]
             dx, dy = max(2, int(w * 0.03)), max(2, int(h * 0.03))
             eval_views = [crop, cv2.convertScaleAbs(crop, alpha=1.06, beta=5)]
@@ -320,11 +309,10 @@ class PatchCoreDetector:
                 eval_views.append(crop[dy : h - dy, dx : w - dx])
             for v in eval_views:
                 with torch.no_grad():
-                    out = model(self._preprocess_crop(v))
+                    out = model(self._preprocess_crop(v, target_size=self.image_size))
                 amap = out.anomaly_map.squeeze().cpu().numpy()
                 score = float(out.pred_score.squeeze().cpu().item())
                 ok_scores.append(score)
-                # Interior 92% pixel peak (ignore outer border padding)
                 mh, mw = amap.shape
                 pad = max(4, int(mh * 0.04))
                 ok_pixel_peaks.append(float(np.percentile(amap[pad : mh - pad, pad : mw - pad], 99.2)))
@@ -335,13 +323,14 @@ class PatchCoreDetector:
             img = cv2.imread(str(p))
             if img is None:
                 continue
+            img, _ = strip_letterbox_borders(img)
             bbox, _ = isolate_foreground_object(img)
             x1, y1, x2, y2 = bbox
             crop = img[y1:y2, x1:x2]
             if crop.size == 0:
                 crop = img
             with torch.no_grad():
-                out = model(self._preprocess_crop(crop))
+                out = model(self._preprocess_crop(crop, target_size=self.image_size))
             amap = out.anomaly_map.squeeze().cpu().numpy()
             score = float(out.pred_score.squeeze().cpu().item())
             mh, mw = amap.shape
@@ -386,10 +375,7 @@ class PatchCoreDetector:
 
         PATCHCORE_CKPT_PATH.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
-            {
-                "memory_bank": model.memory_bank.detach().cpu(),
-                "meta": meta,
-            },
+            {"memory_bank": model.memory_bank.detach().cpu(), "meta": meta},
             str(PATCHCORE_CKPT_PATH),
         )
 
@@ -403,163 +389,132 @@ class PatchCoreDetector:
         return meta
 
     # ------------------------------------------------------------------
-    # PREDICT with PatchCore (wide_resnet50_2) -> OK/NOK Boxes + Heatmap
+    # ANOMALY SCREENING ONLY: Returns score, threshold, heatmap, mask (NO fake boxes!)
     # ------------------------------------------------------------------
     def predict(
         self,
         image_bgr: np.ndarray,
         sensitivity: float = 0.55,
+        use_foreground_isolation: bool = True,
     ) -> Dict[str, Any]:
+        h, w = image_bgr.shape[:2]
+        if use_foreground_isolation:
+            fg_bbox, fg_found = isolate_foreground_object(image_bgr)
+        else:
+            fg_bbox, fg_found = [0, 0, w - 1, h - 1], True
+
+        fg_debug_bgr = render_foreground_debug(image_bgr, fg_bbox, fg_found, used_isolation=use_foreground_isolation)
+
         ready, msg = self.is_ready()
-        if not ready or not self._ensure_loaded():
+        if not ready:
             return {
                 "model_ready": False,
                 "model_name": "",
                 "status_message": msg,
-                "detections": [],
-                "defect_count": 0,
-                "ok_count": 0,
-                "avg_confidence": 0.0,
-                "anomaly_score": 0.0,
-                "image_threshold": 0.0,
+                "error": None,
+                "is_anomalous": None,
+                "anomaly_score": None,
+                "image_threshold": None,
+                "pixel_threshold": None,
+                "anomaly_area_ratio": 0.0,
+                "foreground_bbox": fg_bbox,
+                "foreground_isolated": fg_found,
+                "foreground_debug_bgr": fg_debug_bgr,
                 "heatmap_bgr": None,
+                "mask_bgr": None,
             }
 
-        assert self._model is not None
-        h, w = image_bgr.shape[:2]
+        try:
+            if not self._ensure_loaded() or self._model is None:
+                raise RuntimeError("Failed to load PatchCore checkpoint.")
 
-        # 1. Isolate ONLY the foreground product (ignores floor tiles / table background!)
-        fg_bbox, fg_found = isolate_foreground_object(image_bgr)
-        fx1, fy1, fx2, fy2 = fg_bbox
-        crop = image_bgr[fy1:fy2, fx1:fx2]
-        if crop.size == 0:
-            crop = image_bgr
-            fx1, fy1, fx2, fy2 = 0, 0, w - 1, h - 1
-        ch, cw = crop.shape[:2]
+            fx1, fy1, fx2, fy2 = fg_bbox
+            crop = image_bgr[fy1:fy2, fx1:fx2]
+            if crop.size == 0:
+                crop = image_bgr
+                fx1, fy1, fx2, fy2 = 0, 0, w - 1, h - 1
+            ch, cw = crop.shape[:2]
 
-        # 2. Run Anomalib PatchCore (wide_resnet50_2) forward pass
-        tensor = self._preprocess_crop(crop)
-        with torch.no_grad():
-            output = self._model(tensor)
+            tensor = self._preprocess_crop(crop)
+            with torch.no_grad():
+                output = self._model(tensor)
 
-        raw_score = float(output.pred_score.squeeze().cpu().item())
-        amap_small = output.anomaly_map.squeeze().cpu().numpy().astype(np.float32)
+            raw_score = float(output.pred_score.squeeze().cpu().item())
+            amap_small = output.anomaly_map.squeeze().cpu().numpy().astype(np.float32)
 
-        # Sensitivity slider (0.55 = neutral default; higher = stricter/lower threshold)
-        sens_factor = float(np.clip(1.0 - (sensitivity - 0.55) * 0.45, 0.72, 1.32))
-        img_thresh = float(self._meta.get("image_threshold", 10.0)) * sens_factor
-        pix_thresh = float(self._meta.get("pixel_threshold", 10.0)) * sens_factor
-        ok_mean = float(self._meta.get("ok_score_mean", img_thresh * 0.6))
+            sens_factor = float(np.clip(1.0 - (sensitivity - 0.55) * 0.45, 0.72, 1.32))
+            img_thresh = float(self._meta.get("image_threshold", 10.0)) * sens_factor
+            pix_thresh = float(self._meta.get("pixel_threshold", 10.0)) * sens_factor
+            ok_mean = float(self._meta.get("ok_score_mean", img_thresh * 0.6))
 
-        # Resize pixel anomaly map to the exact foreground crop size
-        amap_crop = cv2.resize(amap_small, (cw, ch), interpolation=cv2.INTER_CUBIC)
-        # Mask out extreme 4% edge border inside crop to prevent crop-boundary artifacts
-        pad_x = max(3, int(cw * 0.04))
-        pad_y = max(3, int(ch * 0.04))
-        interior_mask = np.zeros((ch, cw), dtype=np.uint8)
-        interior_mask[pad_y : max(pad_y + 1, ch - pad_y), pad_x : max(pad_x + 1, cw - pad_x)] = 255
+            amap_crop = cv2.resize(amap_small, (cw, ch), interpolation=cv2.INTER_CUBIC)
+            pad_x = max(3, int(cw * 0.04))
+            pad_y = max(3, int(ch * 0.04))
+            interior_mask = np.zeros((ch, cw), dtype=np.uint8)
+            interior_mask[pad_y : max(pad_y + 1, ch - pad_y), pad_x : max(pad_x + 1, cw - pad_x)] = 255
 
-        # 3. Extract defect hotspot bounding boxes strictly inside foreground product
-        binary_def = ((amap_crop >= pix_thresh) & (interior_mask > 0)).astype(np.uint8) * 255
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        binary_def = cv2.morphologyEx(binary_def, cv2.MORPH_OPEN, k, iterations=1)
-        binary_def = cv2.morphologyEx(binary_def, cv2.MORPH_CLOSE, k, iterations=2)
+            binary_mask_crop = ((amap_crop >= pix_thresh) & (interior_mask > 0)).astype(np.uint8) * 255
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            binary_mask_crop = cv2.morphologyEx(binary_mask_crop, cv2.MORPH_OPEN, k, iterations=1)
+            binary_mask_crop = cv2.morphologyEx(binary_mask_crop, cv2.MORPH_CLOSE, k, iterations=2)
 
-        contours, _ = cv2.findContours(binary_def, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        crop_area = float(cw * ch)
-        detections: List[Dict[str, Any]] = []
+            anomaly_pixels = int(np.count_nonzero(binary_mask_crop))
+            anomaly_area_ratio = round(anomaly_pixels / float(max(1, cw * ch)), 5)
 
-        for c in contours:
-            area = float(cv2.contourArea(c))
-            if area < max(90.0, crop_area * 0.0025):
-                continue
-            rx, ry, rbw, rbh = cv2.boundingRect(c)
-            peak_val = float(np.max(amap_crop[ry : ry + rbh, rx : rx + rbw]))
-            ratio = peak_val / max(1e-5, pix_thresh)
-            conf = round(float(np.clip(0.55 + (ratio - 1.0) * 0.45, 0.56, 0.98)), 4)
+            # Anomalous if image-level score crosses threshold OR meaningful pixel mask area crosses threshold
+            is_anomalous = bool(raw_score >= img_thresh or anomaly_area_ratio >= 0.004)
 
-            gx1, gy1 = float(fx1 + rx), float(fy1 + ry)
-            gx2, gy2 = float(fx1 + rx + rbw), float(fy1 + ry + rbh)
-            detections.append({
-                "class_name": "Surface Defect",
-                "status_tag": "NOK",
-                "confidence": conf,
-                "bbox": [round(gx1, 1), round(gy1, 1), round(gx2, 1), round(gy2, 1)],
-                "area_px": round(float(rbw * rbh), 1),
-                "source": "patchcore_wide_resnet50_2",
-            })
+            heatmap_bgr = self._render_heatmap_overlay(image_bgr, amap_crop, binary_mask_crop, fg_bbox, ok_mean, pix_thresh)
+            full_mask = np.zeros((h, w), dtype=np.uint8)
+            full_mask[fy1:fy2, fx1:fx2] = binary_mask_crop
+            mask_bgr = cv2.cvtColor(full_mask, cv2.COLOR_GRAY2BGR)
 
-        # Sort defects by confidence descending, cap top 10 clean boxes
-        detections.sort(key=lambda d: d["confidence"], reverse=True)
-        detections = detections[:10]
-
-        # If global image score exceeds threshold even without a discrete contour, highlight peak hotspot
-        if not detections and raw_score >= img_thresh:
-            masked_map = np.where(interior_mask > 0, amap_crop, 0.0)
-            _, max_v, _, max_loc = cv2.minMaxLoc(masked_map)
-            mx, my = max_loc
-            hw, hh = max(24, int(cw * 0.14)), max(24, int(ch * 0.14))
-            gx1 = float(max(fx1, fx1 + mx - hw))
-            gy1 = float(max(fy1, fy1 + my - hh))
-            gx2 = float(min(fx2, fx1 + mx + hw))
-            gy2 = float(min(fy2, fy1 + my + hh))
-            conf = round(float(np.clip(0.58 + ((raw_score / max(1e-5, img_thresh)) - 1.0) * 0.4, 0.58, 0.96)), 4)
-            detections.append({
-                "class_name": "Anomaly",
-                "status_tag": "NOK",
-                "confidence": conf,
-                "bbox": [round(gx1, 1), round(gy1, 1), round(gx2, 1), round(gy2, 1)],
-                "area_px": round(float((gx2 - gx1) * (gy2 - gy1)), 1),
-                "source": "patchcore_wide_resnet50_2",
-            })
-
-        # If NO defects detected -> draw crisp Green OK bounding box strictly around the foreground product!
-        if not detections:
-            margin = max(0.0, (img_thresh - raw_score) / max(1e-5, img_thresh - ok_mean + 1e-3))
-            ok_conf = round(float(np.clip(0.78 + margin * 0.19, 0.76, 0.98)), 4)
-            detections.append({
-                "class_name": "OK",
-                "status_tag": "OK",
-                "confidence": ok_conf,
-                "bbox": [float(fx1), float(fy1), float(fx2), float(fy2)],
-                "area_px": round(float(cw * ch), 1),
-                "source": "patchcore_wide_resnet50_2",
-            })
-
-        # 4. Build clean Anomaly Heatmap overlay strictly on the foreground crop
-        heatmap_bgr = self._render_heatmap_overlay(image_bgr, amap_crop, fg_bbox, ok_mean, pix_thresh)
-
-        defect_cnt = sum(1 for d in detections if d["status_tag"] != "OK")
-        ok_cnt = sum(1 for d in detections if d["status_tag"] == "OK")
-        avg_conf = round(sum(d["confidence"] for d in detections) / len(detections), 4) if detections else 0.0
-
-        return {
-            "model_ready": True,
-            "model_name": f"PatchCore ({self.backbone} · anomalib)",
-            "status_message": "PatchCore wide_resnet50_2 inspection completed.",
-            "detections": detections,
-            "defect_count": defect_cnt,
-            "ok_count": ok_cnt,
-            "avg_confidence": avg_conf,
-            "anomaly_score": round(raw_score, 4),
-            "image_threshold": round(img_thresh, 4),
-            "pixel_threshold": round(pix_thresh, 4),
-            "foreground_bbox": fg_bbox,
-            "foreground_isolated": fg_found,
-            "heatmap_bgr": heatmap_bgr,
-        }
+            return {
+                "model_ready": True,
+                "model_name": f"PatchCore ({self.backbone} · anomalib)",
+                "status_message": "PatchCore anomaly screening completed.",
+                "error": None,
+                "is_anomalous": is_anomalous,
+                "anomaly_score": round(raw_score, 4),
+                "image_threshold": round(img_thresh, 4),
+                "pixel_threshold": round(pix_thresh, 4),
+                "anomaly_area_ratio": anomaly_area_ratio,
+                "foreground_bbox": fg_bbox,
+                "foreground_isolated": fg_found,
+                "foreground_debug_bgr": fg_debug_bgr,
+                "heatmap_bgr": heatmap_bgr,
+                "mask_bgr": mask_bgr,
+            }
+        except Exception as exc:
+            logger.exception("PatchCore inference failed")
+            return {
+                "model_ready": False,
+                "model_name": f"PatchCore ({self.backbone})",
+                "status_message": f"PatchCore inference error: {exc}",
+                "error": {"code": "PATCHCORE_INFERENCE_ERROR", "message": str(exc)},
+                "is_anomalous": None,
+                "anomaly_score": None,
+                "image_threshold": None,
+                "pixel_threshold": None,
+                "anomaly_area_ratio": 0.0,
+                "foreground_bbox": fg_bbox,
+                "foreground_isolated": fg_found,
+                "foreground_debug_bgr": fg_debug_bgr,
+                "heatmap_bgr": None,
+                "mask_bgr": None,
+            }
 
     @staticmethod
     def _render_heatmap_overlay(
         image_bgr: np.ndarray,
         amap_crop: np.ndarray,
+        binary_mask_crop: np.ndarray,
         fg_bbox: List[int],
         low_ref: float,
         pix_thresh: float,
     ) -> np.ndarray:
         out = image_bgr.copy()
         fx1, fy1, fx2, fy2 = fg_bbox
-        # Normalize anomaly map so normal pixels stay cool/transparent and >= pix_thresh turn hot red/yellow
         lo = max(0.0, low_ref * 0.7)
         hi = max(lo + 1e-3, pix_thresh * 1.35)
         norm = np.clip((amap_crop - lo) / (hi - lo), 0.0, 1.0)
@@ -568,9 +523,12 @@ class PatchCoreDetector:
 
         roi = out[fy1:fy2, fx1:fx2]
         if roi.shape[:2] == heat_color.shape[:2]:
-            # Only blend regions with noticeable anomaly energy so clean zones remain clear
             alpha = np.clip((norm - 0.25) / 0.75, 0.0, 0.62)[:, :, np.newaxis]
             blended = (roi.astype(np.float32) * (1.0 - alpha) + heat_color.astype(np.float32) * alpha).astype(np.uint8)
+            # Draw crisp red contour outline of the true anomaly mask (no fake class label!)
+            contours, _ = cv2.findContours(binary_mask_crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                cv2.drawContours(blended, contours, -1, (38, 38, 220), 2)
             out[fy1:fy2, fx1:fx2] = blended
             cv2.rectangle(out, (fx1, fy1), (fx2, fy2), (235, 99, 37), 2)
         return out

@@ -317,14 +317,41 @@
           <form id="settings-form" class="stack-12">
             <div class="grid-2">
               <div class="form-group">
-                <label class="form-label" for="set-active-model">Active YOLO Model</label>
+                <label class="form-label" for="set-inspection-mode">Inspection Mode</label>
+                <select id="set-inspection-mode" class="form-select">
+                  <option value="auto">Auto (YOLO Boxes + PatchCore Screening)</option>
+                  <option value="yolo">YOLO Only (กรอบพิกัด + ชื่อตำหนิ)</option>
+                  <option value="patchcore">PatchCore Only (Anomaly Score + Heatmap)</option>
+                  <option value="both">Both (บังคับทั้ง YOLO + PatchCore)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="set-active-model">Active YOLO Model (.pt)</label>
                 <select id="set-active-model" class="form-select">
                   <option value="best.pt">best.pt (Custom Trained)</option>
                 </select>
               </div>
+            </div>
+
+            <div class="grid-4">
               <div class="form-group">
-                <label class="form-label" for="set-min-train">จำนวนภาพขั้นต่ำในการเทรน</label>
+                <label class="form-label" for="set-yolo-imgsz">YOLO Input Size</label>
+                <input id="set-yolo-imgsz" type="number" step="32" min="320" max="1280" class="form-input" value="640" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="set-patchcore-imgsz">PatchCore Size</label>
+                <input id="set-patchcore-imgsz" type="number" step="32" min="224" max="512" class="form-input" value="256" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="set-min-train">Min Train Images</label>
                 <input id="set-min-train" type="number" min="2" max="100" class="form-input" value="10" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="set-fg-iso-default">Foreground Isolation</label>
+                <select id="set-fg-iso-default" class="form-select">
+                  <option value="true">เปิดใช้งาน (ตัดพื้นหลัง)</option>
+                  <option value="false">ปิด (ใช้เต็มภาพ)</option>
+                </select>
               </div>
             </div>
 

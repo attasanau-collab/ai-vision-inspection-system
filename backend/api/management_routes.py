@@ -282,8 +282,8 @@ def system_status(check_supabase: bool = False):
 
     return {
         "status": "online",
-        "backend": "FastAPI + Anomalib PatchCore (wide_resnet50_2) + OpenCV",
-        "primary_model": "PatchCore (wide_resnet50_2 · anomalib)",
+        "backend": "FastAPI + Ultralytics YOLO + Anomalib PatchCore (wide_resnet50_2) + OpenCV",
+        "primary_model": "YOLO (.pt) for defect boxes + PatchCore (wide_resnet50_2 · anomalib) for anomaly screening",
         "anomalib_version": patchcore_detector.anomalib_version,
         "opencv_version": cv2.__version__,
         "model_ready": pc_info["ready"] or yolo_ready,
@@ -292,6 +292,10 @@ def system_status(check_supabase: bool = False):
         "yolo_ready": yolo_ready,
         "yolo_message": yolo_msg,
         "active_model": active_model,
+        "inspection_mode": settings.get("inspection_mode", "auto"),
+        "yolo_imgsz": int(float(settings.get("yolo_imgsz", "640"))),
+        "patchcore_imgsz": int(float(settings.get("patchcore_imgsz", "256"))),
+        "use_foreground_isolation": str(settings.get("use_foreground_isolation", "true")).lower() == "true",
         "training": train_state,
         "counts": {
             "inspections": int(insp_cnt),

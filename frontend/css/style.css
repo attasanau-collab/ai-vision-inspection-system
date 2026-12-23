@@ -1029,6 +1029,12 @@ img {
   color: #78350f;
 }
 
+.verdict-banner.NOT_VERIFIED {
+  background: var(--neutral-soft);
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
 .verdict-code {
   font-size: 26px;
   font-weight: 800;

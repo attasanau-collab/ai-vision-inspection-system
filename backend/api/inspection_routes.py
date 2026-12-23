@@ -38,6 +38,8 @@ from backend.services import (
     measurement_service,
     opencv_processor,
     patchcore_detector,
+    render_foreground_debug,
+    strip_letterbox_borders,
     supabase_sync,
     yolo_detector,
 )
@@ -108,12 +110,15 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
     class_counts: Dict[str, int] = {}
     for d in det_rows:
         dd = dict(d)
+        xyxy = [dd["bbox_x1"], dd["bbox_y1"], dd["bbox_x2"], dd["bbox_y2"]]
         det_item = {
             "id": dd["id"],
+            "label": dd["class_name"],
             "class_name": dd["class_name"],
             "status_tag": dd["status_tag"],
             "confidence": dd["confidence"],
-            "bbox": [dd["bbox_x1"], dd["bbox_y1"], dd["bbox_x2"], dd["bbox_y2"]],
+            "xyxy": xyxy,
+            "bbox": xyxy,
             "area_px": dd["area_px"],
             "source": dd["source"],
         }
@@ -134,8 +139,18 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
             measurement["within_tolerance"] = bool(measurement["within_tolerance"])
 
     heatmap_url = ""
+    mask_url = ""
+    fg_debug_url = ""
+    contract_score = None
+    contract_threshold = None
+    contract_error = None
     if isinstance(opencv_analysis, dict):
         heatmap_url = str(opencv_analysis.get("heatmap_image_url", ""))
+        mask_url = str(opencv_analysis.get("mask_image_url", ""))
+        fg_debug_url = str(opencv_analysis.get("foreground_debug_url", ""))
+        contract_score = opencv_analysis.get("contract_score")
+        contract_threshold = opencv_analysis.get("contract_threshold")
+        contract_error = opencv_analysis.get("contract_error")
 
     return {
         "id": insp_id,
@@ -149,12 +164,19 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
         "annotated_image_path": record_row["annotated_image_path"],
         "original_image_url": f"/uploads/{orig_name}" if orig_name else "",
         "annotated_image_url": f"/results/{ann_name}" if ann_name else "",
+        "heatmap_url": heatmap_url,
         "heatmap_image_url": heatmap_url,
+        "mask_url": mask_url,
+        "foreground_debug_url": fg_debug_url,
         "multi_angle_urls": multi_names,
         "decision": record_row["decision"],
         "decision_reason": record_row["decision_reason"],
         "model_used": record_row["model_used"],
         "model_ready": bool(record_row["model_ready"]),
+        "score": contract_score,
+        "threshold": contract_threshold,
+        "boxes": detections,
+        "error": contract_error,
         "defect_count": record_row["defect_count"],
         "ok_region_count": record_row["ok_region_count"],
         "avg_confidence": record_row["avg_confidence"],
@@ -199,18 +221,21 @@ async def run_inspection(
     material: str = Form(default=""),
     work_order: str = Form(default=""),
     defect_only_mode: Optional[str] = Form(default=None),
+    inspection_mode: Optional[str] = Form(default=None),
+    use_foreground_isolation: Optional[str] = Form(default=None),
 ):
     """
-    Full 5-Step AI Quality Inspection Pipeline:
-      STEP 1: Camera Image Acquisition
-      STEP 2: Product Identification
-      STEP 3: AI Vision (YOLO + Scale-Invariant Reference + OpenCV)
-      STEP 4: Metrology (Calibrated mm or Defect-Only Mode)
-      STEP 5: Decision Engine + 10-Point Verification -> OK / NG / REVIEW
+    Strict 5-Step Quality Inspection Pipeline:
+      - Strips dark letterbox/pillarbox borders before model preprocessing
+      - Role separation:
+          * YOLO (.pt): Labeled defect bounding boxes `boxes: [{ label, confidence, xyxy }]` ONLY
+          * PatchCore (Anomalib wide_resnet50_2): Anomaly screening (`score`, `threshold`, `heatmap_url`, `mask_url`) ONLY — NO fake boxes
+      - Produces foreground isolation debug preview (`foreground_debug_url`)
+      - Returns strict contract: model_used, decision (OK|NG|REVIEW|NOT_VERIFIED), score, threshold, boxes, heatmap_url
     """
     t0 = time.perf_counter()
 
-    # STEP 1: Acquire image
+    # STEP 1: Acquire & preprocess image (strip dark letterbox/pillarbox bars)
     if file is not None:
         orig_path = _save_upload_file(file, UPLOADS_DIR, prefix="insp")
     elif uploaded_filename:
@@ -228,9 +253,13 @@ async def run_inspection(
                 p = _save_upload_file(ef, UPLOADS_DIR, prefix="angle")
                 extra_paths.append(str(p))
 
-    image_bgr = cv2.imread(str(orig_path))
-    if image_bgr is None:
-        raise HTTPException(status_code=400, detail="Failed to decode image for OpenCV/YOLO processing.")
+    raw_bgr = cv2.imread(str(orig_path))
+    if raw_bgr is None:
+        raise HTTPException(status_code=400, detail="Failed to decode image for processing.")
+
+    image_bgr, letterbox_info = strip_letterbox_borders(raw_bgr)
+    if letterbox_info.get("stripped"):
+        cv2.imwrite(str(orig_path), image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
     settings = get_all_settings()
     rules = get_all_rules()
@@ -249,6 +278,15 @@ async def run_inspection(
     else:
         use_defect_only = str(settings.get("default_defect_only_mode", "true")).lower() == "true"
 
+    if use_foreground_isolation is not None:
+        fg_iso_enabled = use_foreground_isolation.strip().lower() in ("true", "1", "yes", "on")
+    else:
+        fg_iso_enabled = str(settings.get("use_foreground_isolation", "true")).lower() == "true"
+
+    selected_mode = (inspection_mode or settings.get("inspection_mode", "auto")).strip().lower()
+    if selected_mode not in ("auto", "yolo", "patchcore", "both"):
+        selected_mode = "auto"
+
     product_info = {
         "product_id": product_id.strip(),
         "part_number": resolved_part_number,
@@ -257,11 +295,12 @@ async def run_inspection(
         "work_order": resolved_work_order,
     }
 
-    # STEP 3A: OpenCV Structural & Surface Analysis (always real)
+    # STEP 3A: OpenCV Image Analysis (always real)
     canny_low = int(float(settings.get("opencv_canny_low", "60")))
     canny_high = int(float(settings.get("opencv_canny_high", "160")))
     min_area = int(float(settings.get("opencv_min_area", "120")))
     sensitivity = float(settings.get("opencv_anomaly_sensitivity", "0.55"))
+    yolo_imgsz = int(float(settings.get("yolo_imgsz", "640")))
 
     opencv_result = opencv_processor.analyze(
         image_bgr,
@@ -269,69 +308,135 @@ async def run_inspection(
         canny_high=canny_high,
         min_area=min_area,
     )
+    opencv_result["letterbox"] = letterbox_info
 
-    # STEP 3B: PRIMARY MODEL — PatchCore (wide_resnet50_2 on Anomalib) + Optional YOLO
+    # STEP 3B: Strict Role-Separated Model Execution
+    #  - YOLO (.pt) -> real labeled boxes ONLY (`boxes: [{label, confidence, xyxy}]`)
+    #  - PatchCore (Anomalib wide_resnet50_2) -> anomaly screening (`score`, `threshold`, `heatmap_url`, `mask_url`) ONLY
     active_model = settings.get("active_model", "best.pt")
     conf_thresh = float(settings.get("confidence_threshold", "0.35"))
     iou_thresh = float(settings.get("iou_threshold", "0.45"))
 
-    pc_res = patchcore_detector.predict(
-        image_bgr,
-        sensitivity=sensitivity,
+    run_yolo = selected_mode in ("auto", "yolo", "both")
+    run_patchcore = selected_mode in ("auto", "patchcore", "both")
+
+    yolo_res = (
+        yolo_detector.detect(
+            image_bgr,
+            active_model_name=active_model,
+            conf_threshold=conf_thresh,
+            iou_threshold=iou_thresh,
+            imgsz=yolo_imgsz,
+        )
+        if run_yolo
+        else {"model_ready": False, "model_name": "", "status_message": "YOLO not selected", "error": None, "boxes": [], "defect_count": 0, "ok_count": 0, "avg_confidence": 0.0, "max_confidence": 0.0}
     )
 
-    yolo_res = yolo_detector.detect(
-        image_bgr,
-        active_model_name=active_model,
-        conf_threshold=conf_thresh,
-        iou_threshold=iou_thresh,
+    pc_res = (
+        patchcore_detector.predict(
+            image_bgr,
+            sensitivity=sensitivity,
+            use_foreground_isolation=fg_iso_enabled,
+        )
+        if run_patchcore
+        else {
+            "model_ready": False,
+            "model_name": "",
+            "status_message": "PatchCore not selected",
+            "error": None,
+            "is_anomalous": None,
+            "anomaly_score": None,
+            "image_threshold": None,
+            "pixel_threshold": None,
+            "foreground_bbox": [0, 0, image_bgr.shape[1] - 1, image_bgr.shape[0] - 1],
+            "foreground_isolated": False,
+            "foreground_debug_bgr": render_foreground_debug(image_bgr, [0, 0, image_bgr.shape[1] - 1, image_bgr.shape[0] - 1], False, used_isolation=False),
+            "heatmap_bgr": None,
+            "mask_bgr": None,
+        }
     )
 
-    combined_detections: List[Dict[str, Any]] = []
-    model_ready = False
+    opencv_result["foreground_isolation"] = {
+        "used": fg_iso_enabled,
+        "found": bool(pc_res.get("foreground_isolated", False)),
+        "bbox": pc_res.get("foreground_bbox", []),
+    }
+
+    # Assemble strict model readiness & contract metrics
+    yolo_ready = bool(yolo_res["model_ready"])
+    pc_ready = bool(pc_res["model_ready"])
+    inference_error = yolo_res.get("error") or pc_res.get("error")
+
+    # If user explicitly picked a single mode (e.g. "yolo" or "patchcore"), that chosen model MUST be ready
+    if selected_mode == "yolo":
+        model_ready = yolo_ready and inference_error is None
+        unready_reason = yolo_res["status_message"] if not model_ready else ""
+    elif selected_mode == "patchcore":
+        model_ready = pc_ready and inference_error is None
+        unready_reason = pc_res["status_message"] if not model_ready else ""
+    elif selected_mode == "both":
+        model_ready = yolo_ready and pc_ready and inference_error is None
+        unready_reason = " | ".join(m for ok, m in ((yolo_ready, yolo_res["status_message"]), (pc_ready, pc_res["status_message"])) if not ok)
+    else:
+        # auto: ready if at least one real model (YOLO .pt or PatchCore) succeeded without error
+        model_ready = (yolo_ready or pc_ready) and inference_error is None
+        unready_reason = (
+            "ยังไม่มีโมเดลที่พร้อมใช้งาน (ไม่พบ YOLO best.pt และยังไม่ได้เทรน PatchCore wide_resnet50_2)"
+            if not model_ready
+            else ""
+        )
+
+    # Boxes strictly come from YOLO ONLY — NEVER fabricated from PatchCore heatmap!
+    real_boxes: List[Dict[str, Any]] = list(yolo_res.get("boxes", [])) if yolo_ready else []
+    defect_boxes = [d for d in real_boxes if d.get("status_tag") != "OK"]
+    ok_boxes = [d for d in real_boxes if d.get("status_tag") == "OK"]
+
     model_used_parts: List[str] = []
-
-    if pc_res["model_ready"]:
-        model_ready = True
+    if yolo_ready:
+        model_used_parts.append(f"YOLO ({yolo_res['model_name']})")
+    if pc_ready:
         model_used_parts.append(pc_res["model_name"])
-        combined_detections.extend(pc_res["detections"])
         opencv_result["patchcore"] = {
             "backbone": patchcore_detector.backbone,
             "anomalib_version": patchcore_detector.anomalib_version,
             "anomaly_score": pc_res["anomaly_score"],
             "image_threshold": pc_res["image_threshold"],
             "pixel_threshold": pc_res["pixel_threshold"],
+            "anomaly_area_ratio": pc_res.get("anomaly_area_ratio", 0.0),
+            "is_anomalous": pc_res["is_anomalous"],
             "foreground_bbox": pc_res["foreground_bbox"],
         }
 
-    if yolo_res["model_ready"]:
-        model_ready = True
-        model_used_parts.append(f"YOLO ({yolo_res['model_name']})")
-        for yd in yolo_res["detections"]:
-            dup = any(
-                _box_iou(yd["bbox"], cd["bbox"]) > 0.45 and yd["status_tag"] == cd["status_tag"]
-                for cd in combined_detections
-            )
-            if not dup:
-                combined_detections.append(yd)
+    # Contract score & threshold reflect the actual screening/detection model that ran
+    if pc_ready:
+        contract_score = pc_res["anomaly_score"]
+        contract_threshold = pc_res["image_threshold"]
+    elif yolo_ready:
+        contract_score = yolo_res.get("max_confidence", 0.0)
+        contract_threshold = conf_thresh
+    else:
+        contract_score = None
+        contract_threshold = None
 
-    defect_dets = [d for d in combined_detections if d.get("status_tag") != "OK"]
-    ok_dets = [d for d in combined_detections if d.get("status_tag") == "OK"]
-    avg_conf = (
-        round(sum(float(d["confidence"]) for d in combined_detections) / len(combined_detections), 4)
-        if combined_detections
-        else 0.0
-    )
+    opencv_result["contract_score"] = contract_score
+    opencv_result["contract_threshold"] = contract_threshold
+    opencv_result["contract_error"] = inference_error
 
     ai_result = {
         "model_ready": model_ready,
-        "model_used": " + ".join(model_used_parts) if model_used_parts else "Not Trained / Not Ready",
-        "patchcore_status": pc_res["status_message"],
-        "yolo_status": yolo_res["status_message"],
-        "detections": combined_detections,
-        "defect_count": len(defect_dets),
-        "ok_region_count": len(ok_dets),
-        "avg_confidence": avg_conf,
+        "unready_reason": unready_reason,
+        "error": inference_error,
+        "yolo_ready": yolo_ready,
+        "patchcore_ready": pc_ready,
+        "patchcore_anomalous": pc_res.get("is_anomalous") if pc_ready else None,
+        "score": contract_score,
+        "threshold": contract_threshold,
+        "model_used": " + ".join(model_used_parts) if model_used_parts else "None (Not Ready)",
+        "boxes": real_boxes,
+        "detections": real_boxes,
+        "defect_count": len(defect_boxes),
+        "ok_region_count": len(ok_boxes),
+        "avg_confidence": yolo_res.get("avg_confidence", 0.0) if yolo_ready else 0.0,
     }
 
     # STEP 4: Metrology
@@ -354,10 +459,10 @@ async def run_inspection(
         settings=settings,
     )
 
-    # Render real annotated image (Green OK boxes & Red NOK boxes on real image) + PatchCore Heatmap
+    # Render real YOLO boxes ONLY (if PatchCore-only, annotated image shows clean image without fake boxes)
     annotated_bgr = draw_inspection_annotations(
         image_bgr=image_bgr,
-        detections=combined_detections,
+        detections=real_boxes,
         opencv_contours=None,
         decision=decision,
     )
@@ -365,10 +470,21 @@ async def run_inspection(
     annotated_path = RESULTS_DIR / f"{insp_code}_annotated.jpg"
     cv2.imwrite(str(annotated_path), annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
+    # Save PatchCore Heatmap & Mask if PatchCore ran
     if pc_res.get("heatmap_bgr") is not None:
         heatmap_path = RESULTS_DIR / f"{insp_code}_heatmap.jpg"
         cv2.imwrite(str(heatmap_path), pc_res["heatmap_bgr"], [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         opencv_result["heatmap_image_url"] = f"/results/{heatmap_path.name}"
+    if pc_res.get("mask_bgr") is not None:
+        mask_path = RESULTS_DIR / f"{insp_code}_mask.jpg"
+        cv2.imwrite(str(mask_path), pc_res["mask_bgr"], [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        opencv_result["mask_image_url"] = f"/results/{mask_path.name}"
+
+    # Always save Foreground Isolation Debug image for operator inspection!
+    if pc_res.get("foreground_debug_bgr") is not None:
+        fg_path = RESULTS_DIR / f"{insp_code}_fg_debug.jpg"
+        cv2.imwrite(str(fg_path), pc_res["foreground_debug_bgr"], [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        opencv_result["foreground_debug_url"] = f"/results/{fg_path.name}"
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     created_at = utc_now_iso()
@@ -400,9 +516,9 @@ async def run_inspection(
             decision_reason,
             ai_result["model_used"],
             1 if model_ready else 0,
-            len(defect_dets),
-            len(ok_dets),
-            avg_conf,
+            len(defect_boxes),
+            len(ok_boxes),
+            ai_result["avg_confidence"],
             json.dumps(opencv_result, ensure_ascii=False),
             elapsed_ms,
             1 if use_defect_only else 0,
@@ -411,8 +527,8 @@ async def run_inspection(
     )
     inspection_id = cur.lastrowid
 
-    for d in combined_detections:
-        x1, y1, x2, y2 = d["bbox"]
+    for d in real_boxes:
+        x1, y1, x2, y2 = d["xyxy"]
         cur.execute(
             """
             INSERT INTO detection_results (
@@ -555,7 +671,7 @@ def get_inspection_history(
     clauses = []
     params: List[Any] = []
 
-    if decision and decision.upper() in ("OK", "NG", "REVIEW"):
+    if decision and decision.upper() in ("OK", "NG", "REVIEW", "NOT_VERIFIED"):
         clauses.append("decision = ?")
         params.append(decision.upper())
     if product_id:

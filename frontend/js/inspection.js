@@ -107,13 +107,17 @@
     const setResultView = (mode) => {
       document.getElementById("tab-show-annotated").classList.toggle("active", mode === "annotated");
       document.getElementById("tab-show-heatmap")?.classList.toggle("active", mode === "heatmap");
+      document.getElementById("tab-show-fgdebug")?.classList.toggle("active", mode === "fgdebug");
       document.getElementById("tab-show-original").classList.toggle("active", mode === "original");
       document.getElementById("result-annotated-img").classList.toggle("hidden", mode !== "annotated");
       document.getElementById("result-heatmap-img")?.classList.toggle("hidden", mode !== "heatmap");
+      document.getElementById("result-fgdebug-img")?.classList.toggle("hidden", mode !== "fgdebug");
       document.getElementById("result-original-img").classList.toggle("hidden", mode !== "original");
     };
+    window._setInspectResultView = setResultView;
     document.getElementById("tab-show-annotated").addEventListener("click", () => setResultView("annotated"));
     document.getElementById("tab-show-heatmap")?.addEventListener("click", () => setResultView("heatmap"));
+    document.getElementById("tab-show-fgdebug")?.addEventListener("click", () => setResultView("fgdebug"));
     document.getElementById("tab-show-original").addEventListener("click", () => setResultView("original"));
   }
 
@@ -293,7 +297,8 @@
       material: document.getElementById("input-material").value.trim(),
       work_order: document.getElementById("input-work-order").value.trim(),
     };
-    const defectOnly = document.getElementById("toggle-defect-only").checked;
+    const defectOnly = document.getElementById("toggle-defect-only")?.checked ?? true;
+    const useFgIsolation = document.getElementById("toggle-fg-isolation")?.checked ?? true;
 
     try {
       let result = null;
@@ -307,13 +312,13 @@
         fd.append("material", productInfo.material);
         fd.append("work_order", productInfo.work_order);
         fd.append("defect_only_mode", defectOnly ? "true" : "false");
+        fd.append("use_foreground_isolation", useFgIsolation ? "true" : "false");
 
         result = await QCApp.apiFetch("/api/inspection/run", {
           method: "POST",
           body: fd,
         });
       } else {
-        // Standalone Auto AI Vision + Scale-Invariant Mobile CV + Supabase Cloud Mode
         const [model, settingsBundle, trainingSamples] = await Promise.all([
           QCApp.cloudGetBrowserModel(),
           QCApp.cloudGetSettings(),
@@ -327,7 +332,8 @@
           model,
           settingsBundle,
           defectOnly,
-          trainingSamples
+          trainingSamples,
+          useFgIsolation
         );
         result = await QCApp.cloudSaveInspection(computed);
       }
@@ -362,10 +368,16 @@
     const annImg = document.getElementById("result-annotated-img");
     const heatImg = document.getElementById("result-heatmap-img");
     const heatTab = document.getElementById("tab-show-heatmap");
+    const fgImg = document.getElementById("result-fgdebug-img");
+    const fgTab = document.getElementById("tab-show-fgdebug");
     const origImg = document.getElementById("result-original-img");
     annImg.src = QCApp.mediaUrl(res.annotated_image_url);
     origImg.src = QCApp.mediaUrl(res.original_image_url);
-    const heatUrl = res.heatmap_image_url || (res.opencv_analysis && res.opencv_analysis.heatmap_image_url) || "";
+
+    const heatUrl = res.heatmap_url || res.heatmap_image_url || (res.opencv_analysis && res.opencv_analysis.heatmap_image_url) || "";
+    const fgDebugUrl = res.foreground_debug_url || (res.opencv_analysis && res.opencv_analysis.foreground_debug_url) || "";
+    const boxes = res.boxes || res.detections || [];
+
     if (heatImg && heatTab) {
       if (heatUrl) {
         heatImg.src = QCApp.mediaUrl(heatUrl);
@@ -373,45 +385,69 @@
       } else {
         heatTab.classList.add("hidden");
       }
-      heatImg.classList.add("hidden");
-      heatTab.classList.remove("active");
     }
-    annImg.classList.remove("hidden");
-    origImg.classList.add("hidden");
-    document.getElementById("tab-show-annotated").classList.add("active");
-    document.getElementById("tab-show-original").classList.remove("active");
+    if (fgImg && fgTab) {
+      if (fgDebugUrl) {
+        fgImg.src = QCApp.mediaUrl(fgDebugUrl);
+        fgTab.classList.remove("hidden");
+      } else {
+        fgTab.classList.add("hidden");
+      }
+    }
 
-    document.getElementById("inline-confidence").textContent =
-      res.avg_confidence > 0 ? `${(res.avg_confidence * 100).toFixed(1)}%` : "N/A";
-    document.getElementById("inline-ok-nok").textContent = `OK: ${res.ok_region_count} · NOK: ${res.defect_count}`;
-    document.getElementById("inline-cv-regions").textContent = `${
-      (res.opencv_analysis && res.opencv_analysis.abnormal_region_count) || 0
-    } บริเวณ`;
+    // Auto-select best initial view: FG Debug if user toggled Debug ON, Heatmap if PatchCore-only, else YOLO boxes
+    const debugOn = document.getElementById("toggle-fg-debug")?.checked;
+    if (debugOn && fgDebugUrl) {
+      window._setInspectResultView("fgdebug");
+    } else if (boxes.length === 0 && heatUrl) {
+      window._setInspectResultView("heatmap");
+    } else {
+      window._setInspectResultView("annotated");
+    }
+
+    document.getElementById("inline-model-used").textContent = res.model_used || "None (Not Ready)";
+    document.getElementById("inline-score-threshold").textContent =
+      res.score != null && res.threshold != null ? `${Number(res.score).toFixed(3)} / ${Number(res.threshold).toFixed(3)}` : "N/A";
+    document.getElementById("inline-ok-nok").textContent = `NOK: ${res.defect_count || 0} · OK: ${res.ok_region_count || 0}`;
     document.getElementById("inline-time").textContent = `${res.processing_time_ms || 0} ms`;
 
+    // Optional Advisory Assistant Note (strictly supplementary, NOT decision maker)
+    const advBox = document.getElementById("inline-advisory-box");
+    const advisory = res.advisory || (res.opencv_analysis && res.opencv_analysis.advisory);
+    if (advBox) {
+      if (advisory && advisory.advisory_summary_th) {
+        advBox.classList.remove("hidden");
+        advBox.innerHTML = `<i data-lucide="info"></i><div><strong>AI Advisory (คำอธิบายเสริม — ไม่ใช่ตัวตัดสินหลัก):</strong> ${QCApp.escapeHtml(advisory.advisory_summary_th)}</div>`;
+      } else {
+        advBox.classList.add("hidden");
+      }
+    }
+
     const list = document.getElementById("inline-defects-list");
-    if (!res.detections || !res.detections.length) {
+    if (!boxes.length) {
       list.innerHTML = `
         <div class="alert alert-info">
           <i data-lucide="info"></i>
           <div>${
-            res.model_ready
-              ? "ไม่พบ Bounding Box ในภาพนี้"
-              : "ยังไม่ได้เทรนโมเดลตรวจจับตำหนิ — กรุณาไปที่หน้า Settings -> เทรนโมเดล (10 ภาพ) เพื่อสอนจุดดี (OK) และจุดเสีย (NOK)"
+            !res.model_ready
+              ? "โมเดลยังไม่พร้อมหรือเกิดข้อผิดพลาด (NOT_VERIFIED) — ไม่สร้างกรอบจำลอง"
+              : heatUrl
+              ? "โหมด PatchCore Anomaly Screening: คืนค่า anomaly_score, threshold และ Heatmap (ไม่มีกรอบชื่อตำหนิ — ใช้โมเดล YOLO .pt หากต้องการกรอบชื่อตำหนิ)"
+              : "YOLO ไม่พบกรอบตำหนิในภาพนี้"
           }</div>
         </div>`;
     } else {
-      list.innerHTML = res.detections
+      list.innerHTML = boxes
         .map((d) => {
           const isOk = d.status_tag === "OK";
-          const detailLine = d.detail_th ? `<div class="list-sub" style="color:var(--text-secondary);">${QCApp.escapeHtml(d.detail_th)}</div>` : "";
+          const label = d.label || d.class_name || "Defect";
+          const coords = (d.xyxy || d.bbox || []).map((v) => Math.round(v)).join(", ");
           return `
             <div class="list-row">
               <span class="badge ${isOk ? "badge-ok" : "badge-ng"}">${isOk ? "OK" : "NOK"}</span>
               <div class="list-meta">
-                <div class="list-title">${QCApp.escapeHtml(d.class_name)}</div>
-                ${detailLine}
-                <div class="list-sub">Confidence: ${(d.confidence * 100).toFixed(1)}% · Source: ${QCApp.escapeHtml(d.source)} · Area: ${d.area_px} px²</div>
+                <div class="list-title">${QCApp.escapeHtml(label)}</div>
+                <div class="list-sub">Confidence: ${(d.confidence * 100).toFixed(1)}% · xyxy: [${coords}] · ${QCApp.escapeHtml(d.source || "yolo")}</div>
               </div>
             </div>`;
         })

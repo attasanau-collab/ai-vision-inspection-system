@@ -154,27 +154,21 @@ window.QCLayout = (() => {
       }
     }
 
-    // Standalone Vercel + Supabase Cloud Mode (Free Groq AI Vision + MobileNet v2 PatchCore)
-    const [model, aiStatus] = await Promise.all([
-      QCApp.cloudGetBrowserModel(),
-      QCApp.getAIVisionStatus(),
-    ]);
+    // Standalone Vercel + Supabase Cloud Mode (TF.js MobileNet v2 PatchCore ONLY counts as model_ready;
+    // Advisory Groq/Gemini is supplementary only and NEVER counts as primary model readiness!)
+    const model = await QCApp.cloudGetBrowserModel();
     const localTrained = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
-    const groqReady = Boolean(aiStatus.groq_configured || QCApp.getGroqApiKey());
-    const ready = Boolean(groqReady || localTrained);
 
     if (bDot) bDot.className = "status-dot online";
-    if (bText) bText.textContent = groqReady ? "Groq AI Vision + Supabase" : "PatchCore + Supabase";
-    if (mDot) mDot.className = ready ? "status-dot online" : "status-dot warn";
+    if (bText) bText.textContent = "PatchCore + Supabase";
+    if (mDot) mDot.className = localTrained ? "status-dot online" : "status-dot warn";
     if (mText) {
-      mText.textContent = groqReady
-        ? "Auto AI Vision"
-        : localTrained
+      mText.textContent = localTrained
         ? `PatchCore (OK ${model.ok_count} / NG ${model.ng_count})`
-        : "Standby · Ready to Train";
+        : "Not Trained (NOT_VERIFIED)";
     }
-    syncPills(ready, groqReady ? "AI Ready" : localTrained ? "Ready" : "Standby");
-    return { mode: "supabase", model_ready: ready, model };
+    syncPills(localTrained, localTrained ? "PatchCore" : "Not Ready");
+    return { mode: "supabase", model_ready: localTrained, model };
   }
 
   return { mount, refreshStatusPills };

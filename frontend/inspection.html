@@ -132,6 +132,20 @@
                 </div>
                 <label class="switch-row" style="cursor:pointer;">
                   <div>
+                    <div style="font-size:13px;font-weight:600;color:var(--text-primary);">ตัดพื้นหลังอัตโนมัติ (Foreground Isolation)</div>
+                    <div class="form-hint">ตัดพื้นกระเบื้อง/โต๊ะออกก่อนส่งเข้า PatchCore (ปิดได้หากภาพถ่ายใกล้เต็มเฟรม)</div>
+                  </div>
+                  <input type="checkbox" id="toggle-fg-isolation" checked />
+                </label>
+                <label class="switch-row" style="cursor:pointer;">
+                  <div>
+                    <div style="font-size:13px;font-weight:600;color:var(--text-primary);">Debug: เปิดดูภาพหลังตัดพื้นหลังอัตโนมัติ</div>
+                    <div class="form-hint">เช็กว่ากรอบตัดพื้นหลังไม่ได้ตัดขอบชิ้นงานจนเกิด False NG</div>
+                  </div>
+                  <input type="checkbox" id="toggle-fg-debug" />
+                </label>
+                <label class="switch-row" style="cursor:pointer;">
+                  <div>
                     <div style="font-size:13px;font-weight:600;color:var(--text-primary);">ตรวจเฉพาะจุดเสีย (Defect-Only)</div>
                     <div class="form-hint">ไม่นำขนาดพิกเซลมาตัดสินสำหรับกล้องมือถือ</div>
                   </div>
@@ -162,31 +176,33 @@
           </div>
         </div>
 
-        <!-- Original vs Bounding Box Annotated vs PatchCore Heatmap Toggle -->
+        <!-- Image View Tabs: YOLO Boxes | PatchCore Heatmap | Foreground Debug | Original -->
         <div class="tabs-bar" style="margin-bottom:10px;">
-          <button type="button" class="tab-btn active" id="tab-show-annotated">กรอบ OK / NOK</button>
-          <button type="button" class="tab-btn hidden" id="tab-show-heatmap">Heatmap (PatchCore)</button>
-          <button type="button" class="tab-btn" id="tab-show-original">ภาพต้นฉบับ</button>
+          <button type="button" class="tab-btn active" id="tab-show-annotated">YOLO Boxes</button>
+          <button type="button" class="tab-btn hidden" id="tab-show-heatmap">Heatmap</button>
+          <button type="button" class="tab-btn hidden" id="tab-show-fgdebug">FG Debug</button>
+          <button type="button" class="tab-btn" id="tab-show-original">Original</button>
         </div>
 
         <div class="camera-stage" style="margin-bottom:14px;">
-          <img id="result-annotated-img" alt="Annotated inspection result" />
+          <img id="result-annotated-img" alt="YOLO Bounding Boxes" />
           <img id="result-heatmap-img" class="hidden" alt="PatchCore Anomaly Heatmap" />
+          <img id="result-fgdebug-img" class="hidden" alt="Foreground Isolation Debug" />
           <img id="result-original-img" class="hidden" alt="Original image" />
         </div>
 
         <div class="kv-grid" style="margin-bottom:12px;">
           <div class="kv-item">
-            <div class="kv-k">Confidence (AVG)</div>
-            <div class="kv-v tabular" id="inline-confidence">-</div>
+            <div class="kv-k">Model Used</div>
+            <div class="kv-v" id="inline-model-used">-</div>
           </div>
           <div class="kv-item">
-            <div class="kv-k">OK Zones / NOK Defects</div>
+            <div class="kv-k">Score / Threshold</div>
+            <div class="kv-v tabular" id="inline-score-threshold">-</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-k">YOLO Boxes (NOK / OK)</div>
             <div class="kv-v tabular" id="inline-ok-nok">-</div>
-          </div>
-          <div class="kv-item">
-            <div class="kv-k">OpenCV Surface Regions</div>
-            <div class="kv-v tabular" id="inline-cv-regions">-</div>
           </div>
           <div class="kv-item">
             <div class="kv-k">Processing Time</div>
@@ -194,6 +210,7 @@
           </div>
         </div>
 
+        <div id="inline-advisory-box" class="alert alert-info hidden" style="margin-bottom:12px;"></div>
         <div id="inline-defects-list" class="stack-12"></div>
       </section>
     </main>

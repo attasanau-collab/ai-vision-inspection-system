@@ -31,6 +31,10 @@ DEFAULT_SETTINGS = {
     "confidence_threshold": "0.35",
     "iou_threshold": "0.45",
     "active_model": "best.pt",
+    "inspection_mode": "auto",  # auto | yolo | patchcore | both
+    "yolo_imgsz": "640",
+    "patchcore_imgsz": "256",
+    "use_foreground_isolation": "true",
     "defect_classes": json.dumps([
         "Scratch",
         "Crack",
