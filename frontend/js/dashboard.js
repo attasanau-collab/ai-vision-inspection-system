@@ -35,23 +35,22 @@
       }
     }
 
-    // Standalone Supabase Cloud Mode (Vercel default)
-    const [rows, model, aiStatus] = await Promise.all([
+    // Standalone Supabase Cloud Mode (Free MobileNet v2 PatchCore)
+    const [rows, model] = await Promise.all([
       QCApp.cloudListInspections(),
       QCApp.cloudGetBrowserModel(),
-      QCApp.getAIVisionStatus(),
     ]);
-    const ready = Boolean(aiStatus.ready || (model && (model.ok_templates?.length || model.defect_prototypes?.length)));
+    const ready = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
 
     if (sourceBadge) {
-      sourceBadge.textContent = aiStatus.ready ? "AI Vision + Supabase" : "Supabase Cloud";
-      sourceBadge.className = aiStatus.ready ? "badge badge-ok" : "badge badge-blue";
+      sourceBadge.textContent = ready ? "PatchCore AI + Supabase" : "Supabase Cloud";
+      sourceBadge.className = ready ? "badge badge-ok" : "badge badge-blue";
     }
     if (!ready && alertEl) {
       alertEl.classList.remove("hidden");
-      document.getElementById("model-alert-title").textContent = "เปิดใช้งาน AI Vision อัตโนมัติ หรือเทรนโมเดล 10 ภาพ";
+      document.getElementById("model-alert-title").textContent = "เทรน AI อัตโนมัติ (ฟรี 100% · ไม่ต้องลากกรอบเอง)";
       document.getElementById("model-alert-desc").textContent =
-        "ใส่ Gemini Vision API Key (ฟรี) ในหน้า Settings เพื่อให้ AI จับภาพวิเคราะห์ตำหนิได้เองทันที หรือเทรนโมเดลจากภาพจริง 10 ภาพ";
+        "ไปที่หน้า Settings -> เพิ่มรูปสินค้าปกติ (OK) 3–10 รูป แล้วกด 'ให้ AI เรียนรู้เองอัตโนมัติ' ระบบจะแยกเฉพาะตัวสินค้า (ตัดพื้นหลังออกเอง) และตรวจจับจุดเสียให้ทันที";
     }
     renderDashboard(computeStats(rows || []));
   }

@@ -38,16 +38,18 @@
       }
     }
 
-    // Standalone Supabase Cloud Mode
+    // Standalone Supabase Cloud Mode (Free MobileNet v2 PatchCore)
     usePythonBackend = false;
-    const [model, prods, aiStatus] = await Promise.all([
+    const [model, prods] = await Promise.all([
       QCApp.cloudGetBrowserModel(),
       QCApp.cloudListProducts(),
-      QCApp.getAIVisionStatus(),
     ]);
-    const ready = Boolean(aiStatus.ready || (model && (model.ok_templates?.length || model.defect_prototypes?.length)));
+    const ready = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
     if (!ready) {
       document.getElementById("inspect-model-warning").classList.remove("hidden");
+    } else if (window.QCBrowserVision && window.QCBrowserVision.ensureMobileNet) {
+      // Pre-warm MobileNet v2 in background so inspection is instant!
+      QCBrowserVision.ensureMobileNet();
     }
     savedProducts = prods || [];
     populateProducts(savedProducts);

@@ -9,6 +9,8 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="css/style.css" />
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -44,19 +46,18 @@
       </div>
 
       <!-- ================================================================
-           TAB 1: 10-IMAGE MODEL TRAINER
+           TAB 1: ZERO-DRAW AI AUTO-TRAINER (100% FREE MobileNet v2 PatchCore)
            ================================================================ -->
       <div id="panel-train" class="stack-16">
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title"><i data-lucide="graduation-cap"></i> เทรนโมเดลตรวจจุดเสียด้วยภาพจริง (ขั้นต่ำ 10 ภาพ)</h2>
+            <h2 class="card-title"><i data-lucide="graduation-cap"></i> เทรน AI อัตโนมัติ (ไม่ต้องลากกรอบเอง · ฟรี 100%)</h2>
             <span id="train-count-badge" class="badge badge-review">0 / 10 ภาพ</span>
           </div>
 
           <p class="form-hint" style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">
-            อัปโหลดหรือถ่ายภาพชิ้นงานจริงอย่างน้อย <strong>10 ภาพ</strong> (รวมทั้งภาพปกติ <strong>OK</strong> และภาพที่มีตำหนิ <strong>NOK</strong>)
-            แล้วลากกรอบสี่เหลี่ยมชี้ตำแหน่งว่าตรงไหนดี (กรอบเขียว) และตรงไหนเสีย (กรอบแดง)
-            ระบบจะจำลองระยะถ่ายใกล้-ไกลให้อัตโนมัติเพื่อให้ใช้กับกล้องมือถือได้แม่นยำ
+            แค่ถ่ายหรือเลือกรูป <strong>สินค้าปกติ (OK)</strong> (แนะนำ 5–10 รูป จากระยะใกล้-ไกลต่างกันเล็กน้อย) และรูป <strong>สินค้ามีตำหนิ (NG)</strong> (ถ้ามี)
+            <strong>ไม่ต้องลากกรอบสี่เหลี่ยมเอง!</strong> AI (MobileNet v2 PatchCore) จะแยกเฉพาะวัตถุตรงหน้า (ตัดพื้นหลังออกเอง) และเรียนรู้จุดดี/จุดเสียให้อัตโนมัติ ฟรี 100% ไม่ต้องใช้บัตรเครดิต
           </p>
 
           <div class="progress-track" style="margin-bottom:10px;">
@@ -67,106 +68,144 @@
             <i data-lucide="info"></i>
             <div style="flex:1;">
               <div style="font-weight:600;" id="train-status-stage">สถานะโมเดล: รอภาพตัวอย่าง</div>
-              <div id="train-status-msg" style="margin-top:2px;">เพิ่มภาพตัวอย่างครบ 10 ภาพ แล้วกด "เริ่มเทรนโมเดล"</div>
+              <div id="train-status-msg" style="margin-top:2px;">เพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 3–10 รูป แล้วกด "ให้ AI เรียนรู้เองอัตโนมัติ"</div>
               <div id="train-job-bar-wrap" class="progress-track hidden" style="margin-top:8px;">
                 <div class="progress-fill" id="train-job-bar" style="width:0%;background:var(--ok);"></div>
               </div>
             </div>
           </div>
 
-          <!-- Upload & Interactive Box Annotator -->
-          <div class="grid-2-desktop">
-            <div class="stack-12">
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <label class="btn btn-primary btn-sm" style="cursor:pointer;flex:1;">
+          <!-- Simple 2-Button Zero-Draw Upload (Multi-select + Camera) -->
+          <div class="grid-2-desktop" style="display:grid;gap:12px;">
+            <div class="card" style="background:var(--surface-subtle);padding:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                <strong style="color:var(--ok-text);font-size:14px;">1. เพิ่มรูปสินค้าปกติ (OK)</strong>
+                <span id="ok-sample-count" class="badge badge-ok">0 รูป</span>
+              </div>
+              <p class="form-hint" style="margin:0 0 10px;">ถ่ายสินค้าที่สมบูรณ์หลายมุม/ระยะ AI จะเรียนรู้ว่าแบบนี้คือผ่าน (OK)</p>
+              <div class="grid-2">
+                <label class="btn btn-ok btn-sm" style="cursor:pointer;">
                   <i data-lucide="camera"></i>
-                  <span>ถ่ายภาพเทรน</span>
-                  <input type="file" id="train-camera-input" accept="image/*" capture="environment" class="hidden" />
+                  <span>ถ่ายรูป OK</span>
+                  <input type="file" id="quick-ok-camera" accept="image/*" capture="environment" class="hidden" />
                 </label>
-                <label class="btn btn-secondary btn-sm" style="cursor:pointer;flex:1;">
-                  <i data-lucide="image-plus"></i>
-                  <span>เลือกภาพจาก Gallery</span>
-                  <input type="file" id="train-file-input" accept="image/*" class="hidden" />
+                <label class="btn btn-secondary btn-sm" style="cursor:pointer;border-color:var(--ok);color:var(--ok-text);">
+                  <i data-lucide="images"></i>
+                  <span>เลือกหลายรูป OK</span>
+                  <input type="file" id="quick-ok-files" accept="image/*" multiple class="hidden" />
                 </label>
-              </div>
-
-              <!-- Box Tag Selector -->
-              <div class="grid-2">
-                <button type="button" id="mode-box-ok" class="btn btn-secondary btn-sm" style="border-color:var(--ok);color:var(--ok-text);">
-                  <span class="status-dot online"></span> วาดกรอบ OK (จุดปกติ)
-                </button>
-                <button type="button" id="mode-box-nok" class="btn btn-ng btn-sm">
-                  <span class="status-dot" style="background:#fff;"></span> วาดกรอบ NOK (จุดเสีย)
-                </button>
-              </div>
-
-              <div class="grid-2">
-                <div class="form-group">
-                  <label class="form-label" for="train-defect-class">ประเภทตำหนิ (เมื่อวาด NOK)</label>
-                  <select id="train-defect-class" class="form-select">
-                    <option value="Scratch">Scratch (รอยขีดข่วน)</option>
-                    <option value="Crack">Crack (รอยแตก)</option>
-                    <option value="Dent">Dent (รอยบุบ)</option>
-                    <option value="Missing Part">Missing Part (ชิ้นส่วนหาย)</option>
-                    <option value="Surface Defect">Surface Defect (ความผิดปกติบนผิว)</option>
-                    <option value="Misalignment">Misalignment (วางตำแหน่งผิด)</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label class="form-label" for="train-sample-type">ประเภทภาพนี้</label>
-                  <select id="train-sample-type" class="form-select">
-                    <option value="NG">NG — ภาพที่มีจุดเสีย</option>
-                    <option value="OK">OK — ภาพชิ้นงานปกติ (อ้างอิง)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="annotator-wrap" id="annotator-wrap">
-                <canvas id="annotator-canvas" class="annotator-canvas" width="640" height="480"></canvas>
-              </div>
-              <div class="form-hint" id="annotator-hint">เลือกภาพด้านบน แล้วใช้นิ้วหรือเมาส์ลากกรอบสี่เหลี่ยมบนตำแหน่งจุดเสีย (แดง) หรือจุดปกติ (เขียว)</div>
-
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" id="btn-undo-box" class="btn btn-secondary btn-sm">ย้อนกลับ 1 กรอบ</button>
-                <button type="button" id="btn-clear-boxes" class="btn btn-secondary btn-sm">ล้างกรอบทั้งหมด</button>
-                <button type="button" id="btn-save-sample" class="btn btn-primary btn-sm" style="margin-left:auto;">
-                  <i data-lucide="save"></i>
-                  <span>บันทึกภาพตัวอย่างนี้</span>
-                </button>
               </div>
             </div>
 
-            <!-- Right side: Boxes list + Start Training Controls -->
-            <div class="stack-12">
-              <div style="font-size:13px;font-weight:700;color:var(--text-secondary);">กรอบที่วาดบนภาพปัจจุบัน</div>
-              <div id="current-boxes-list" class="stack-12">
-                <div class="form-hint">ยังไม่ได้วาดกรอบบนภาพ</div>
+            <div class="card" style="background:var(--surface-subtle);padding:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                <strong style="color:var(--ng-text);font-size:14px;">2. เพิ่มรูปสินค้าเสีย (NG · ไม่บังคับ)</strong>
+                <span id="ng-sample-count" class="badge badge-ng">0 รูป</span>
               </div>
-
-              <hr style="border:none;border-top:1px solid var(--border);margin:6px 0;" />
-
-              <div class="form-group">
-                <label class="form-label" for="train-epochs">จำนวนรอบการเทรน YOLO (Epochs)</label>
-                <input id="train-epochs" type="number" class="form-input" value="25" min="5" max="100" />
-                <span class="form-hint">ค่าแนะนำ 20–30 รอบ (ใช้เวลาประมาณ 1–3 นาทีบน CPU และเร็วมากบน GPU)</span>
+              <p class="form-hint" style="margin:0 0 10px;">เพิ่มรูปสินค้าที่มีตำหนิ AI จะหาจุดที่ต่างจากรูป OK เองอัตโนมัติ</p>
+              <div class="grid-2">
+                <label class="btn btn-ng btn-sm" style="cursor:pointer;">
+                  <i data-lucide="camera"></i>
+                  <span>ถ่ายรูป NG</span>
+                  <input type="file" id="quick-ng-camera" accept="image/*" capture="environment" class="hidden" />
+                </label>
+                <label class="btn btn-secondary btn-sm" style="cursor:pointer;border-color:var(--ng);color:var(--ng-text);">
+                  <i data-lucide="images"></i>
+                  <span>เลือกหลายรูป NG</span>
+                  <input type="file" id="quick-ng-files" accept="image/*" multiple class="hidden" />
+                </label>
               </div>
+            </div>
+          </div>
 
-              <label class="switch-row" style="cursor:pointer;">
-                <div>
-                  <div style="font-size:13px;font-weight:600;">เทรน Ultralytics YOLO ร่วมกับ Scale-Invariant CV</div>
-                  <div class="form-hint">สร้างไฟล์ weights/best.pt จริงพร้อมจำลองระยะถ่ายใกล้-ไกล</div>
+          <div style="margin-top:14px;display:flex;flex-direction:column;gap:10px;">
+            <button type="button" id="btn-start-training" class="btn btn-primary btn-block" style="min-height:48px;font-size:15px;">
+              <i data-lucide="sparkles"></i>
+              <span>ให้ AI เรียนรู้เองอัตโนมัติ (AI Auto-Train)</span>
+            </button>
+          </div>
+
+          <!-- Collapsible Advanced Manual Box Annotator (Optional — for Python YOLO .pt training) -->
+          <details style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px;">
+            <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--text-secondary);">
+              โหมดขั้นสูง: วาดกรอบสี่เหลี่ยมเอง / อัปโหลดไฟล์ YOLO (.pt)
+            </summary>
+            <div class="grid-2-desktop" style="margin-top:12px;">
+              <div class="stack-12">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <label class="btn btn-primary btn-sm" style="cursor:pointer;flex:1;">
+                    <i data-lucide="camera"></i>
+                    <span>ถ่ายภาพวาดกรอบ</span>
+                    <input type="file" id="train-camera-input" accept="image/*" capture="environment" class="hidden" />
+                  </label>
+                  <label class="btn btn-secondary btn-sm" style="cursor:pointer;flex:1;">
+                    <i data-lucide="image-plus"></i>
+                    <span>เลือกภาพ</span>
+                    <input type="file" id="train-file-input" accept="image/*" class="hidden" />
+                  </label>
                 </div>
-                <input type="checkbox" id="toggle-run-yolo" checked />
-              </label>
 
-              <button type="button" id="btn-start-training" class="btn btn-ok btn-block" style="min-height:48px;">
-                <i data-lucide="play"></i>
-                <span>เริ่มเทรนโมเดล (Start Training)</span>
-              </button>
+                <div class="grid-2">
+                  <button type="button" id="mode-box-ok" class="btn btn-secondary btn-sm" style="border-color:var(--ok);color:var(--ok-text);">
+                    <span class="status-dot online"></span> วาดกรอบ OK
+                  </button>
+                  <button type="button" id="mode-box-nok" class="btn btn-ng btn-sm">
+                    <span class="status-dot" style="background:#fff;"></span> วาดกรอบ NOK
+                  </button>
+                </div>
 
-              <!-- Direct .pt upload -->
-              <div style="border-top:1px solid var(--border);padding-top:12px;">
-                <div style="font-size:13px;font-weight:600;margin-bottom:6px;">หรืออัปโหลดไฟล์โมเดล YOLO (.pt) ที่เทรนไว้แล้ว</div>
+                <div class="grid-2">
+                  <div class="form-group">
+                    <label class="form-label" for="train-defect-class">ประเภทตำหนิ</label>
+                    <select id="train-defect-class" class="form-select">
+                      <option value="Scratch">Scratch (รอยขีดข่วน)</option>
+                      <option value="Crack">Crack (รอยแตก)</option>
+                      <option value="Dent">Dent (รอยบุบ)</option>
+                      <option value="Missing Part">Missing Part (ชิ้นส่วนหาย)</option>
+                      <option value="Surface Defect">Surface Defect (ความผิดปกติบนผิว)</option>
+                      <option value="Misalignment">Misalignment (วางตำแหน่งผิด)</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label class="form-label" for="train-sample-type">ประเภทภาพนี้</label>
+                    <select id="train-sample-type" class="form-select">
+                      <option value="NG">NG — ภาพที่มีจุดเสีย</option>
+                      <option value="OK">OK — ภาพชิ้นงานปกติ</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="annotator-wrap" id="annotator-wrap">
+                  <canvas id="annotator-canvas" class="annotator-canvas" width="640" height="480"></canvas>
+                </div>
+                <div class="form-hint" id="annotator-hint">โหมดนี้ไม่จำเป็นต้องใช้ — แนะนำใช้ปุ่มเพิ่มรูป OK/NG ด้านบนให้ AI คิดเอง</div>
+
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" id="btn-undo-box" class="btn btn-secondary btn-sm">ย้อนกลับ</button>
+                  <button type="button" id="btn-clear-boxes" class="btn btn-secondary btn-sm">ล้างกรอบ</button>
+                  <button type="button" id="btn-save-sample" class="btn btn-primary btn-sm" style="margin-left:auto;">บันทึกภาพพร้อมกรอบ</button>
+                </div>
+              </div>
+
+              <div class="stack-12">
+                <div style="font-size:13px;font-weight:700;color:var(--text-secondary);">กรอบที่วาดบนภาพปัจจุบัน</div>
+                <div id="current-boxes-list" class="stack-12">
+                  <div class="form-hint">ยังไม่ได้วาดกรอบ</div>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="train-epochs">YOLO Epochs (เฉพาะเมื่อใช้ Python PC)</label>
+                  <input id="train-epochs" type="number" class="form-input" value="25" min="5" max="100" />
+                </div>
+
+                <label class="switch-row" style="cursor:pointer;">
+                  <div>
+                    <div style="font-size:13px;font-weight:600;">เทรน Ultralytics YOLO (Python PC)</div>
+                    <div class="form-hint">ใช้เฉพาะเมื่อเชื่อมต่อเซิร์ฟเวอร์ Python</div>
+                  </div>
+                  <input type="checkbox" id="toggle-run-yolo" checked />
+                </label>
+
                 <label class="btn btn-secondary btn-sm btn-block" style="cursor:pointer;">
                   <i data-lucide="upload"></i>
                   <span>อัปโหลดไฟล์ best.pt</span>
@@ -174,14 +213,17 @@
                 </label>
               </div>
             </div>
-          </div>
+          </details>
         </section>
 
         <!-- Saved Training Dataset Gallery -->
         <section class="card">
           <div class="card-header">
             <h2 class="card-title"><i data-lucide="images"></i> ชุดภาพตัวอย่างสำหรับเทรน (Training Dataset)</h2>
-            <button type="button" id="btn-refresh-samples" class="btn btn-secondary btn-sm">รีเฟรช</button>
+            <div style="display:flex;gap:6px;">
+              <button type="button" id="btn-clear-all-samples" class="btn btn-danger-outline btn-sm">ล้างทั้งหมด</button>
+              <button type="button" id="btn-refresh-samples" class="btn btn-secondary btn-sm">รีเฟรช</button>
+            </div>
           </div>
           <div id="training-samples-list" class="grid-2-desktop" style="display:grid;gap:10px;">
             <div class="form-hint">กำลังโหลดภาพตัวอย่าง...</div>

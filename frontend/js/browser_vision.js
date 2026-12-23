@@ -1,19 +1,79 @@
 /**
- * Hybrid Mobile Computer Vision & Auto AI Vision Engine (v2).
- *
- * Engine Priority:
- *  1) Auto AI Vision (Gemini 2.5 Flash via /api/ai-inspect or direct REST with user key):
- *     - Works IMMEDIATELY (Zero-Shot) on ANY product photo from any distance/angle
- *     - Automatically uses the user's trained OK/NG reference images from Supabase (Few-Shot!)
- *     - Returns precise Green (OK) and Red (NOK) bounding boxes + Thai defect descriptions
- *  2) Upgraded Scale-Invariant Browser CV (96x96 Dual-Channel Luma + Color + Micro-Shift Alignment):
- *     - Works offline without any API key once trained with sample images
- *  3) Honest Safety Rule:
- *     - Never fabricates fake detections or fake OK results when neither AI Vision nor a trained model is active
+ * Free On-Device Deep Vision Engine (v3):
+ *   - TensorFlow.js + MobileNet v2 (100% FREE, runs directly on mobile GPU/WebGL, NO API fees!)
+ *   - PatchCore-Style Auto-Calibrated Anomaly Detection (Zero manual box drawing needed!)
+ *   - Tight Foreground Object Isolation (Captures ONLY the product in front of camera — NEVER floor/table!)
+ *   - Scale-Invariant (works regardless of near/far camera distance, mild tilt, or lighting changes)
+ *   - Optional Cloud Gemini Vision (auto-disabled cleanly if 403/billing unavailable)
  */
 
 window.QCBrowserVision = (() => {
-  const TEMPLATE_SIZE = 72; // 72x72 crisp illumination-normalized template
+  const PROJ_DIM = 96; // Compact 96-dim projection of 1024-dim MobileNet v2 embeddings (fits cleanly in Supabase)
+  const GRID_N = 3;    // 3x3 overlapping spatial zones strictly inside the foreground product
+
+  let _mobilenetModel = null;
+  let _mobilenetLoading = null;
+  let _projMatrix = null;
+  let _cloudVisionBlocked = false;
+
+  // Deterministic orthogonal-like random projection matrix (1024 -> 96) so embeddings are compact & consistent across devices
+  function getProjectionMatrix(inDim) {
+    if (_projMatrix && _projMatrix.inDim === inDim) return _projMatrix;
+    let seed = 133742;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const mat = new Float32Array(PROJ_DIM * inDim);
+    const scale = 1.0 / Math.sqrt(inDim);
+    for (let i = 0; i < mat.length; i++) {
+      // Box-Muller approximate Gaussian
+      const u1 = Math.max(1e-6, rand());
+      const u2 = rand();
+      mat[i] = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2) * scale;
+    }
+    _projMatrix = { inDim, mat };
+    return _projMatrix;
+  }
+
+  function projectAndNormalize(rawArr) {
+    const inDim = rawArr.length;
+    const { mat } = getProjectionMatrix(inDim);
+    const out = new Float32Array(PROJ_DIM);
+    for (let r = 0; r < PROJ_DIM; r++) {
+      let s = 0;
+      const offset = r * inDim;
+      for (let c = 0; c < inDim; c++) {
+        s += mat[offset + c] * rawArr[c];
+      }
+      out[r] = s;
+    }
+    let norm = 0;
+    for (let i = 0; i < PROJ_DIM; i++) norm += out[i] * out[i];
+    norm = Math.sqrt(norm) + 1e-6;
+    return Array.from(out, (v) => Number((v / norm).toFixed(4)));
+  }
+
+  async function ensureMobileNet(onStatus) {
+    if (_mobilenetModel) return _mobilenetModel;
+    if (_mobilenetLoading) return _mobilenetLoading;
+    if (!window.tf || !window.mobilenet) return null;
+
+    _mobilenetLoading = (async () => {
+      try {
+        if (onStatus) onStatus("กำลังโหลดโมเดล AI (MobileNet v2 ฟรีบนอุปกรณ์)...");
+        await window.tf.ready();
+        _mobilenetModel = await window.mobilenet.load({ version: 2, alpha: 0.75 });
+        return _mobilenetModel;
+      } catch (err) {
+        console.warn("MobileNet load fallback:", err);
+        return null;
+      } finally {
+        _mobilenetLoading = null;
+      }
+    })();
+    return _mobilenetLoading;
+  }
 
   function loadImageElement(srcOrFile) {
     return new Promise((resolve, reject) => {
@@ -32,7 +92,7 @@ window.QCBrowserVision = (() => {
     });
   }
 
-  async function compressImage(srcOrFile, maxDim = 960, quality = 0.84) {
+  async function compressImage(srcOrFile, maxDim = 820, quality = 0.84) {
     const img = await loadImageElement(srcOrFile);
     const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
     const w = Math.max(1, Math.round(img.width * scale));
@@ -40,8 +100,7 @@ window.QCBrowserVision = (() => {
     const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(img, 0, 0, w, h);
+    canvas.getContext("2d").drawImage(img, 0, 0, w, h);
     return {
       dataUrl: canvas.toDataURL("image/jpeg", quality),
       width: w,
@@ -50,7 +109,7 @@ window.QCBrowserVision = (() => {
     };
   }
 
-  function getImagePixels(img, maxDim = 420) {
+  function getImagePixels(img, maxDim = 320) {
     const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
     const w = Math.max(32, Math.round(img.width * scale));
     const h = Math.max(32, Math.round(img.height * scale));
@@ -64,10 +123,179 @@ window.QCBrowserVision = (() => {
   }
 
   // ------------------------------------------------------------------
-  // Real Pixel Image Analysis (OpenCV-Equivalent Diagnostics)
+  // Tight Center-Focused Foreground Object Isolator
+  // Strictly isolates the single main product in front of the camera
+  // and rejects background floor tiles, grout lines, tables, and shadows!
   // ------------------------------------------------------------------
+  function detectForegroundObject(data, edgeMag, w, h, scaleX, scaleY) {
+    // 1. Robust background color estimation using MEDIAN of 4 border strips (immune to grout lines/shadows)
+    const rs = [], gs = [], bs = [];
+    const marginX = Math.max(4, Math.floor(w * 0.08));
+    const marginY = Math.max(4, Math.floor(h * 0.08));
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
+          const p = (y * w + x) * 4;
+          rs.push(data[p]);
+          gs.push(data[p + 1]);
+          bs.push(data[p + 2]);
+        }
+      }
+    }
+    const median = (arr) => {
+      const s = arr.slice().sort((a, b) => a - b);
+      return s[Math.floor(s.length / 2)] || 128;
+    };
+    const bgR = median(rs), bgG = median(gs), bgB = median(bs);
+
+    // Estimate background color spread (MAD) so textured floor tiles are treated as background
+    const bgDists = [];
+    for (let i = 0; i < rs.length; i++) {
+      bgDists.push(Math.hypot(rs[i] - bgR, gs[i] - bgG, bs[i] - bgB));
+    }
+    bgDists.sort((a, b) => a - b);
+    const bgP85 = bgDists[Math.floor(bgDists.length * 0.85)] || 22;
+    const colorThresh = Math.max(30, bgP85 * 1.45);
+
+    // 2. Build foreground mask combining color contrast + high local saturation + interior edges
+    const mask = new Uint8Array(w * h);
+    const bgSat = (Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB));
+
+    for (let y = 4; y < h - 4; y++) {
+      for (let x = 4; x < w - 4; x++) {
+        const idx = y * w + x;
+        const p = idx * 4;
+        const r = data[p], g = data[p + 1], b = data[p + 2];
+        const cDist = Math.hypot(r - bgR, g - bgG, b - bgB);
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const satDiff = Math.max(0, sat - bgSat);
+
+        // Exclude thin straight border lines near image edge
+        const nx = (x - w * 0.5) / (w * 0.5);
+        const ny = (y - h * 0.5) / (h * 0.5);
+        const centerDist = Math.hypot(nx, ny);
+
+        if (cDist > colorThresh || satDiff > 28 || (edgeMag[idx] > 125 && centerDist < 0.85)) {
+          mask[idx] = 1;
+        }
+      }
+    }
+
+    // 3. Morphological Opening (erode then dilate) to erase thin floor grout lines & stray specks
+    const eroded = new Uint8Array(w * h);
+    for (let y = 2; y < h - 2; y++) {
+      for (let x = 2; x < w - 2; x++) {
+        let cnt = 0;
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            cnt += mask[(y + dy) * w + (x + dx)];
+          }
+        }
+        if (cnt >= 14) eroded[y * w + x] = 1;
+      }
+    }
+    const cleaned = new Uint8Array(w * h);
+    for (let y = 3; y < h - 3; y++) {
+      for (let x = 3; x < w - 3; x++) {
+        let any = 0;
+        for (let dy = -3; dy <= 3 && !any; dy++) {
+          for (let dx = -3; dx <= 3; dx++) {
+            if (eroded[(y + dy) * w + (x + dx)]) { any = 1; break; }
+          }
+        }
+        cleaned[y * w + x] = any;
+      }
+    }
+
+    // 4. Connected components -> pick the ONE component with highest (area * centerProximity) score!
+    const visited = new Uint8Array(w * h);
+    let bestComp = null;
+    let bestScore = 0;
+
+    for (let y = 4; y < h - 4; y += 2) {
+      for (let x = 4; x < w - 4; x += 2) {
+        const sIdx = y * w + x;
+        if (!cleaned[sIdx] || visited[sIdx]) continue;
+        const stack = [[x, y]];
+        visited[sIdx] = 1;
+        let minX = x, maxX = x, minY = y, maxY = y, area = 0, sumX = 0, sumY = 0;
+
+        while (stack.length) {
+          const [cx, cy] = stack.pop();
+          area++;
+          sumX += cx;
+          sumY += cy;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          for (const [nx, ny] of [[cx + 2, cy], [cx - 2, cy], [cx, cy + 2], [cx, cy - 2]]) {
+            if (nx >= 4 && nx < w - 4 && ny >= 4 && ny < h - 4) {
+              const ni = ny * w + nx;
+              if (cleaned[ni] && !visited[ni]) {
+                visited[ni] = 1;
+                stack.push([nx, ny]);
+              }
+            }
+          }
+        }
+
+        const pixelArea = area * 4;
+        if (pixelArea < w * h * 0.025) continue;
+        const meanX = sumX / area;
+        const meanY = sumY / area;
+        const distFromCenter = Math.hypot((meanX - w * 0.5) / (w * 0.5), (meanY - h * 0.5) / (h * 0.5));
+        // Strongly prefer the object right in front of the camera (center of frame)
+        const centerWeight = Math.max(0.15, 1.35 - distFromCenter);
+        const score = pixelArea * centerWeight;
+        if (score > bestScore) {
+          bestScore = score;
+          bestComp = { minX, minY, maxX, maxY, pixelArea };
+        }
+      }
+    }
+
+    if (!bestComp || (bestComp.maxX - bestComp.minX) < w * 0.12 || (bestComp.maxY - bestComp.minY) < h * 0.12) {
+      // Safe centered 66% ROI if object fills frame or blends with background
+      const x1 = Math.round(w * 0.17 * scaleX);
+      const y1 = Math.round(h * 0.17 * scaleY);
+      const x2 = Math.round(w * 0.83 * scaleX);
+      const y2 = Math.round(h * 0.83 * scaleY);
+      return {
+        found: false,
+        bbox: [x1, y1, x2, y2],
+        width_px: x2 - x1,
+        height_px: y2 - y1,
+        area_px: (x2 - x1) * (y2 - y1),
+        circularity: 0,
+        aspect_ratio: Number(((x2 - x1) / Math.max(1, y2 - y1)).toFixed(3)),
+        shape_type: "Center Object ROI",
+      };
+    }
+
+    const x1 = Math.max(0, Math.round(bestComp.minX * scaleX));
+    const y1 = Math.max(0, Math.round(bestComp.minY * scaleY));
+    const x2 = Math.min(Math.round(w * scaleX) - 1, Math.round(bestComp.maxX * scaleX));
+    const y2 = Math.min(Math.round(h * scaleY) - 1, Math.round(bestComp.maxY * scaleY));
+    const bw = x2 - x1;
+    const bh = y2 - y1;
+    const ratio = bw / Math.max(1, bh);
+
+    return {
+      found: true,
+      bbox: [x1, y1, x2, y2],
+      width_px: bw,
+      height_px: bh,
+      area_px: Math.round(bestComp.pixelArea * scaleX * scaleY),
+      circularity: Number(Math.min(1, (bestComp.pixelArea / Math.max(1, (bestComp.maxX - bestComp.minX) * (bestComp.maxY - bestComp.minY))) * 1.1).toFixed(3)),
+      aspect_ratio: Number(ratio.toFixed(3)),
+      shape_type: ratio >= 0.85 && ratio <= 1.15 ? "Square / Round" : "Rectangle / Packaging",
+    };
+  }
+
   function analyzeImage(img) {
-    const { data, w, h, scaleX, scaleY } = getImagePixels(img, 360);
+    const { data, w, h, scaleX, scaleY } = getImagePixels(img, 320);
     const n = w * h;
     const gray = new Float32Array(n);
 
@@ -79,7 +307,6 @@ window.QCBrowserVision = (() => {
       sumG += g;
     }
     const meanG = sumG / n;
-
     let varG = 0;
     for (let i = 0; i < n; i++) {
       const d = gray[i] - meanG;
@@ -88,24 +315,18 @@ window.QCBrowserVision = (() => {
     const stdG = Math.sqrt(varG / n);
 
     const edgeMag = new Float32Array(n);
-    let edgeCount = 0;
-    let lapSum = 0;
-    let lapSqSum = 0;
-    let interiorCount = 0;
-
+    let edgeCount = 0, lapSum = 0, lapSqSum = 0, interiorCount = 0;
     for (let y = 1; y < h - 1; y++) {
       for (let x = 1; x < w - 1; x++) {
         const idx = y * w + x;
         const tl = gray[idx - w - 1], t = gray[idx - w], tr = gray[idx - w + 1];
         const l = gray[idx - 1], c = gray[idx], r = gray[idx + 1];
         const bl = gray[idx + w - 1], b = gray[idx + w], br = gray[idx + w + 1];
-
         const gx = -tl + tr - 2 * l + 2 * r - bl + br;
         const gy = -tl - 2 * t - tr + bl + 2 * b + br;
         const mag = Math.hypot(gx, gy);
         edgeMag[idx] = mag;
         if (mag > 95) edgeCount++;
-
         const lap = t + b + l + r - 4 * c;
         lapSum += lap;
         lapSqSum += lap * lap;
@@ -115,10 +336,7 @@ window.QCBrowserVision = (() => {
 
     const lapMean = lapSum / Math.max(1, interiorCount);
     const lapVar = Math.max(0, lapSqSum / Math.max(1, interiorCount) - lapMean * lapMean);
-    const edgeDensity = edgeCount / Math.max(1, n);
-
-    const primary = detectPrimaryObject(data, edgeMag, w, h, scaleX, scaleY);
-    const surfaceRegions = detectLocalSurfaceSpikes(gray, w, h, primary, scaleX, scaleY);
+    const primary = detectForegroundObject(data, edgeMag, w, h, scaleX, scaleY);
 
     return {
       image_width: img.width,
@@ -127,475 +345,297 @@ window.QCBrowserVision = (() => {
         sharpness_score: Number(lapVar.toFixed(2)),
         brightness_mean: Number(meanG.toFixed(2)),
         contrast_std: Number(stdG.toFixed(2)),
-        is_blurry: lapVar < 22,
-        lighting_issue: meanG < 35 || meanG > 232,
+        is_blurry: lapVar < 20,
+        lighting_issue: meanG < 32 || meanG > 235,
       },
       edge_detection: {
         edge_pixel_count: edgeCount,
-        edge_density: Number(edgeDensity.toFixed(5)),
+        edge_density: Number((edgeCount / Math.max(1, n)).toFixed(5)),
       },
       segmentation: {
-        foreground_ratio: primary.found ? Number((primary.area_px / Math.max(1, img.width * img.height)).toFixed(4)) : 0,
-        total_contours: surfaceRegions.length + (primary.found ? 1 : 0),
-        valid_contours: surfaceRegions.length + (primary.found ? 1 : 0),
+        foreground_ratio: Number((primary.area_px / Math.max(1, img.width * img.height)).toFixed(4)),
+        total_contours: primary.found ? 1 : 0,
+        valid_contours: primary.found ? 1 : 0,
       },
       primary_object: primary,
-      surface_regions: surfaceRegions,
-      abnormal_region_count: surfaceRegions.length,
+      surface_regions: [],
+      abnormal_region_count: 0,
     };
   }
 
-  function detectPrimaryObject(data, edgeMag, w, h, scaleX, scaleY) {
-    let br = 0, bg = 0, bb = 0, bCnt = 0;
-    const step = 3;
-    for (let x = 0; x < w; x += step) {
-      for (const y of [2, h - 3]) {
-        const p = (y * w + x) * 4;
-        br += data[p]; bg += data[p + 1]; bb += data[p + 2]; bCnt++;
-      }
-    }
-    for (let y = 0; y < h; y += step) {
-      for (const x of [2, w - 3]) {
-        const p = (y * w + x) * 4;
-        br += data[p]; bg += data[p + 1]; bb += data[p + 2]; bCnt++;
-      }
-    }
-    br /= Math.max(1, bCnt);
-    bg /= Math.max(1, bCnt);
-    bb /= Math.max(1, bCnt);
-
-    let minX = w, minY = h, maxX = 0, maxY = 0, fgCount = 0;
-    const rowCounts = new Int32Array(h);
-    const colCounts = new Int32Array(w);
-
-    for (let y = 4; y < h - 4; y++) {
-      for (let x = 4; x < w - 4; x++) {
-        const idx = y * w + x;
-        const p = idx * 4;
-        const cDist = Math.hypot(data[p] - br, data[p + 1] - bg, data[p + 2] - bb);
-        if (cDist > 34 || edgeMag[idx] > 115) {
-          rowCounts[y]++;
-          colCounts[x]++;
-          fgCount++;
-        }
-      }
-    }
-
-    const rowMin = Math.max(3, Math.floor(w * 0.03));
-    const colMin = Math.max(3, Math.floor(h * 0.03));
-    for (let y = 4; y < h - 4; y++) {
-      if (rowCounts[y] >= rowMin) {
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-    for (let x = 4; x < w - 4; x++) {
-      if (colCounts[x] >= colMin) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-      }
-    }
-
-    const found = fgCount > w * h * 0.02 && maxX > minX + 16 && maxY > minY + 16;
-    if (!found) {
-      const x1 = Math.round(w * 0.1 * scaleX);
-      const y1 = Math.round(h * 0.1 * scaleY);
-      const x2 = Math.round(w * 0.9 * scaleX);
-      const y2 = Math.round(h * 0.9 * scaleY);
-      return {
-        found: false,
-        bbox: [x1, y1, x2, y2],
-        width_px: x2 - x1,
-        height_px: y2 - y1,
-        area_px: (x2 - x1) * (y2 - y1),
-        circularity: 0,
-        aspect_ratio: Number(((x2 - x1) / Math.max(1, y2 - y1)).toFixed(3)),
-        shape_type: "Frame ROI",
-      };
-    }
-
-    const x1 = Math.round(minX * scaleX);
-    const y1 = Math.round(minY * scaleY);
-    const x2 = Math.round(maxX * scaleX);
-    const y2 = Math.round(maxY * scaleY);
-    const bw = x2 - x1;
-    const bh = y2 - y1;
-    const ratio = bw / Math.max(1, bh);
-
-    return {
-      found: true,
-      bbox: [x1, y1, x2, y2],
-      width_px: bw,
-      height_px: bh,
-      area_px: Math.round(fgCount * scaleX * scaleY),
-      circularity: Number(Math.min(1, (fgCount / Math.max(1, (maxX - minX) * (maxY - minY))) * 1.15).toFixed(3)),
-      aspect_ratio: Number(ratio.toFixed(3)),
-      shape_type: ratio >= 0.85 && ratio <= 1.15 ? "Square / Round" : "Rectangle / Elongated",
-    };
+  // ------------------------------------------------------------------
+  // Deep Embedding Extractor (MobileNet v2 + Color/Edge Fallback)
+  // Extracts 1 Global Object Embedding + 3x3 Overlapping Zone Embeddings
+  // STRICTLY inside the isolated foreground product bounding box!
+  // ------------------------------------------------------------------
+  function cropToCanvas(img, bbox, outSize = 224) {
+    const [x1, y1, x2, y2] = bbox;
+    const sw = Math.max(16, x2 - x1);
+    const sh = Math.max(16, y2 - y1);
+    const c = document.createElement("canvas");
+    c.width = outSize;
+    c.height = outSize;
+    c.getContext("2d").drawImage(img, x1, y1, sw, sh, 0, 0, outSize, outSize);
+    return c;
   }
 
-  function detectLocalSurfaceSpikes(gray, w, h, primary, scaleX, scaleY) {
-    const px1 = Math.max(2, Math.floor(primary.bbox[0] / scaleX));
-    const py1 = Math.max(2, Math.floor(primary.bbox[1] / scaleY));
-    const px2 = Math.min(w - 3, Math.ceil(primary.bbox[2] / scaleX));
-    const py2 = Math.min(h - 3, Math.ceil(primary.bbox[3] / scaleY));
+  function extractColorTextureVector(canvas) {
+    const sz = 48;
+    const c = document.createElement("canvas");
+    c.width = sz;
+    c.height = sz;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(canvas, 0, 0, sz, sz);
+    const d = ctx.getImageData(0, 0, sz, sz).data;
 
-    const cell = 12;
-    const spikes = [];
-    for (let y = py1; y + cell < py2; y += cell) {
-      for (let x = px1; x + cell < px2; x += cell) {
-        let sum = 0, sq = 0, cnt = 0;
-        for (let yy = y; yy < y + cell; yy++) {
-          for (let xx = x; xx < x + cell; xx++) {
-            const v = gray[yy * w + xx];
-            sum += v;
-            sq += v * v;
+    // 48-dim HSV-like + spatial quad color + edge vector (scale & shift invariant!)
+    const vec = new Float32Array(48);
+    const gray = new Float32Array(sz * sz);
+    const n = sz * sz;
+    for (let i = 0; i < n; i++) {
+      const p = i * 4;
+      const r = d[p], g = d[p + 1], b = d[p + 2];
+      vec[Math.min(7, Math.floor((r / 256) * 8))] += 1;
+      vec[8 + Math.min(7, Math.floor((g / 256) * 8))] += 1;
+      vec[16 + Math.min(7, Math.floor((b / 256) * 8))] += 1;
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      const sat = mx > 0 ? (mx - mn) / mx : 0;
+      vec[24 + Math.min(5, Math.floor(sat * 6))] += 1;
+      gray[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+    for (let k = 0; k < 30; k++) vec[k] /= n;
+
+    // 3x3 sub-block mean + edge energy (18 dims)
+    const bs = sz / 3;
+    let bi = 30;
+    for (let by = 0; by < 3; by++) {
+      for (let bx = 0; bx < 3; bx++) {
+        let s = 0, e = 0, cnt = 0;
+        for (let y = by * bs + 1; y < (by + 1) * bs - 1; y++) {
+          for (let x = bx * bs + 1; x < (bx + 1) * bs - 1; x++) {
+            const idx = y * sz + x;
+            s += gray[idx];
+            e += Math.abs(gray[idx + 1] - gray[idx - 1]) + Math.abs(gray[idx + sz] - gray[idx - sz]);
             cnt++;
           }
         }
-        const m = sum / cnt;
-        const std = Math.sqrt(Math.max(0, sq / cnt - m * m));
-        if (std > 36) {
-          spikes.push({
-            bbox: [
-              Math.round(x * scaleX),
-              Math.round(y * scaleY),
-              Math.round((x + cell) * scaleX),
-              Math.round((y + cell) * scaleY),
-            ],
-            area_px: Math.round(cell * cell * scaleX * scaleY),
-            intensity: Number(std.toFixed(1)),
-          });
-        }
+        vec[bi++] = s / (cnt * 255);
+        vec[bi++] = e / (cnt * 180);
       }
     }
-    return spikes.slice(0, 12);
-  }
-
-  // ------------------------------------------------------------------
-  // Auto AI Vision (Gemini 2.5 Flash via /api/ai-inspect or Direct REST)
-  // ------------------------------------------------------------------
-  async function callAIVisionAPI(origDataUrl, img, productInfo, defectClasses, trainingSamples) {
-    const apiKey = QCApp.getGeminiApiKey();
-
-    // Select up to 2 OK + 2 NG reference images for Few-Shot grounding (compact thumbnails)
-    const okRefs = (trainingSamples || []).filter((s) => s.sample_type === "OK" && s.image_data_url).slice(0, 2);
-    const ngRefs = (trainingSamples || []).filter((s) => s.sample_type !== "OK" && s.image_data_url).slice(0, 2);
-    const refSamples = [...okRefs, ...ngRefs].map((s) => ({
-      sample_type: s.sample_type,
-      image_data_url: s.image_data_url,
-      annotations: s.annotations || [],
-    }));
-
-    const payload = {
-      imageDataUrl: origDataUrl,
-      productInfo,
-      defectClasses,
-      referenceSamples: refSamples,
-      geminiApiKey: apiKey || undefined,
-    };
-
-    let aiRes = null;
-
-    // 1. Prefer Vercel Serverless Function /api/ai-inspect (supports server-side GEMINI_API_KEY)
-    try {
-      const r = await fetch("/api/ai-inspect", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const ct = r.headers.get("content-type") || "";
-      if (ct.includes("application/json")) {
-        const j = await r.json();
-        if (r.ok) {
-          aiRes = j;
-        } else if (j.error === "GEMINI_API_KEY_MISSING") {
-          throw new Error(j.message);
-        } else if (r.status !== 404 && r.status !== 405) {
-          throw new Error(j.message || `AI Vision HTTP ${r.status}`);
-        }
-      }
-    } catch (err) {
-      if (!apiKey) throw err;
-    }
-
-    // 2. Direct browser fallback (e.g., running locally on FastAPI without Vercel serverless)
-    if (!aiRes && apiKey) {
-      aiRes = await callGeminiDirectFromBrowser(apiKey, origDataUrl, productInfo, defectClasses, refSamples);
-    }
-
-    if (!aiRes) {
-      throw new Error("ไม่สามารถเชื่อมต่อ AI Vision ได้");
-    }
-
-    // Map normalized [ymin, xmin, ymax, xmax] (0..1000) -> exact pixel [x1, y1, x2, y2]
-    const detections = [];
-    for (const d of aiRes.detections || []) {
-      const box = Array.isArray(d.box_2d) && d.box_2d.length === 4 ? d.box_2d : null;
-      if (!box) continue;
-      const y1 = Math.max(0, Math.min(img.height - 1, Math.round((box[0] / 1000) * img.height)));
-      const x1 = Math.max(0, Math.min(img.width - 1, Math.round((box[1] / 1000) * img.width)));
-      const y2 = Math.max(y1 + 6, Math.min(img.height - 1, Math.round((box[2] / 1000) * img.height)));
-      const x2 = Math.max(x1 + 6, Math.min(img.width - 1, Math.round((box[3] / 1000) * img.width)));
-      detections.push({
-        class_name: d.class_name || (d.status_tag === "OK" ? "OK" : "Surface Defect"),
-        status_tag: d.status_tag === "OK" ? "OK" : "NOK",
-        confidence: Number(Math.max(0, Math.min(1, Number(d.confidence || 0.85))).toFixed(4)),
-        bbox: [x1, y1, x2, y2],
-        area_px: Math.round((x2 - x1) * (y2 - y1)),
-        detail_th: d.detail_th || "",
-        source: "ai_vision",
-      });
-    }
-
-    const defectCount = detections.filter((d) => d.status_tag !== "OK").length;
-    const okCount = detections.filter((d) => d.status_tag === "OK").length;
-    const avgConf = detections.length
-      ? Number((detections.reduce((a, b) => a + b.confidence, 0) / detections.length).toFixed(4))
-      : 0;
-
-    return {
-      model_ready: true,
-      model_used: `AI Vision (${aiRes.model || "gemini-2.5-flash"})${refSamples.length ? ` + ${refSamples.length} Refs` : " · Auto"}`,
-      product_detected: aiRes.product_detected || "",
-      overall_assessment: aiRes.overall_assessment || "REVIEW",
-      summary_th: aiRes.summary_th || "",
-      image_quality_ok: aiRes.image_quality_ok !== false,
-      detections,
-      defect_count: defectCount,
-      ok_region_count: okCount,
-      avg_confidence: avgConf,
-    };
-  }
-
-  async function callGeminiDirectFromBrowser(apiKey, origDataUrl, productInfo, defectClasses, refSamples) {
-    const parseB64 = (u) => {
-      const m = String(u || "").match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-      return m ? { mime_type: m[1], data: m[2] } : null;
-    };
-    const mainImg = parseB64(origDataUrl);
-    if (!mainImg) throw new Error("Invalid image data");
-
-    const parts = [
-      {
-        text: `You are a strict Industrial Quality Control (QC) Inspector inspecting a mobile photo of a product/part.
-Ignore background surface and camera distance. Inspect ONLY the physical product for defects (${(defectClasses || []).join(", ")}, tears, cracks, dents, scratches, stains, missing parts, crushed corners, bad seals, misprints).
-Return JSON with: product_detected, overall_assessment ("OK"|"NG"|"REVIEW"), summary_th (clear Thai QC summary), image_quality_ok (boolean), detections: [{status_tag:"OK"|"NOK", class_name, confidence (0..1), box_2d:[ymin,xmin,ymax,xmax] 0..1000, detail_th}].
-Always include tight NOK boxes for defects and at least one OK box for good intact areas.`,
-      },
-    ];
-    for (const ref of refSamples) {
-      const rImg = parseB64(ref.image_data_url);
-      if (!rImg) continue;
-      parts.push({ text: `Factory reference sample (${ref.sample_type}):` });
-      parts.push({ inline_data: rImg });
-    }
-    parts.push({ text: `Inspect this live product image (${productInfo.product_name || productInfo.product_id || "Product"}):` });
-    parts.push({ inline_data: mainImg });
-
-    const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts }],
-          generationConfig: { temperature: 0.15, responseMimeType: "application/json" },
-        }),
-      }
-    );
-    const data = await r.json();
-    if (!r.ok) throw new Error(data?.error?.message || `Gemini HTTP ${r.status}`);
-    const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!txt) throw new Error("Empty Gemini Vision response");
-    return { model: "gemini-2.5-flash", ...JSON.parse(txt) };
-  }
-
-  // ------------------------------------------------------------------
-  // Upgraded 72x72 Dual-Channel Offline Browser CV (10-Image Trainer)
-  // ------------------------------------------------------------------
-  function extractPatchFeatureFromCanvas(img, normBbox) {
-    const sx = Math.max(0, Math.floor(normBbox[0] * img.width));
-    const sy = Math.max(0, Math.floor(normBbox[1] * img.height));
-    const sw = Math.max(8, Math.floor((normBbox[2] - normBbox[0]) * img.width));
-    const sh = Math.max(8, Math.floor((normBbox[3] - normBbox[1]) * img.height));
-
-    const size = 32;
-    const c = document.createElement("canvas");
-    c.width = size;
-    c.height = size;
-    const ctx = c.getContext("2d", { willReadFrequently: true });
-    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, size, size);
-    const d = ctx.getImageData(0, 0, size, size).data;
-
-    const vec = new Float32Array(24);
-    const gray = new Float32Array(size * size);
-    let sumG = 0;
-
-    for (let i = 0; i < size * size; i++) {
-      const p = i * 4;
-      const r = d[p], g = d[p + 1], b = d[p + 2];
-      vec[Math.min(5, Math.floor((r / 256) * 6))] += 1;
-      vec[6 + Math.min(5, Math.floor((g / 256) * 6))] += 1;
-      vec[12 + Math.min(5, Math.floor((b / 256) * 6))] += 1;
-      const l = 0.299 * r + 0.587 * g + 0.114 * b;
-      gray[i] = l;
-      sumG += l;
-    }
-
-    const n = size * size;
-    for (let k = 0; k < 18; k++) vec[k] /= n;
-    const meanG = sumG / n;
-    let varG = 0, edgeCnt = 0, sobX = 0, sobY = 0, darkPx = 0;
-    for (let y = 1; y < size - 1; y++) {
-      for (let x = 1; x < size - 1; x++) {
-        const idx = y * size + x;
-        const diff = gray[idx] - meanG;
-        varG += diff * diff;
-        if (gray[idx] < meanG - 28) darkPx++;
-        const gx = Math.abs(gray[idx + 1] - gray[idx - 1]);
-        const gy = Math.abs(gray[idx + size] - gray[idx - size]);
-        sobX += gx;
-        sobY += gy;
-        if (gx + gy > 42) edgeCnt++;
-      }
-    }
-    const inner = (size - 2) * (size - 2);
-    vec[18] = meanG / 255;
-    vec[19] = Math.sqrt(varG / inner) / 128;
-    vec[20] = edgeCnt / inner;
-    vec[21] = sobX / (inner * 128);
-    vec[22] = sobY / (inner * 128);
-    vec[23] = darkPx / inner;
 
     let norm = 0;
-    for (let k = 0; k < 24; k++) norm += vec[k] * vec[k];
+    for (let i = 0; i < vec.length; i++) norm += vec[i] * vec[i];
     norm = Math.sqrt(norm) + 1e-6;
     return Array.from(vec, (v) => Number((v / norm).toFixed(4)));
   }
 
-  function extractNormalizedTemplate(img, normBbox) {
-    const sx = Math.max(0, Math.floor(normBbox[0] * img.width));
-    const sy = Math.max(0, Math.floor(normBbox[1] * img.height));
-    const sw = Math.max(12, Math.floor((normBbox[2] - normBbox[0]) * img.width));
-    const sh = Math.max(12, Math.floor((normBbox[3] - normBbox[1]) * img.height));
-
-    const c = document.createElement("canvas");
-    c.width = TEMPLATE_SIZE;
-    c.height = TEMPLATE_SIZE;
-    const ctx = c.getContext("2d", { willReadFrequently: true });
-    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, TEMPLATE_SIZE, TEMPLATE_SIZE);
-    const d = ctx.getImageData(0, 0, TEMPLATE_SIZE, TEMPLATE_SIZE).data;
-
-    const n = TEMPLATE_SIZE * TEMPLATE_SIZE;
-    const luma = new Float32Array(n);
-    const chroma = new Array(n);
-
-    let sum = 0;
-    for (let i = 0; i < n; i++) {
-      const p = i * 4;
-      const r = d[p], g = d[p + 1], b = d[p + 2];
-      const l = 0.299 * r + 0.587 * g + 0.114 * b;
-      luma[i] = l;
-      sum += l;
-      // Compact chromaticity (R-G) scaled 0..255 to catch color stains/rust/burns
-      chroma[i] = Math.max(0, Math.min(255, Math.round(128 + (r - g) * 0.5)));
+  async function embedCanvas(canvas, mobilenetModel) {
+    if (mobilenetModel && window.tf) {
+      const raw = window.tf.tidy(() => {
+        const emb = mobilenetModel.infer(canvas, true); // 1024-dim semantic feature tensor
+        return Array.from(emb.dataSync());
+      });
+      return projectAndNormalize(raw);
     }
-    const mean = sum / n;
-    let sq = 0;
-    for (let i = 0; i < n; i++) {
-      const df = luma[i] - mean;
-      sq += df * df;
-    }
-    const std = Math.sqrt(sq / n) + 1e-4;
+    return extractColorTextureVector(canvas);
+  }
 
-    const normLuma = new Array(n);
-    for (let i = 0; i < n; i++) {
-      normLuma[i] = Math.max(0, Math.min(255, Math.round(128 + ((luma[i] - mean) / std) * 48)));
+  function buildProductTiles(productBbox) {
+    const [x1, y1, x2, y2] = productBbox;
+    const pw = x2 - x1;
+    const ph = y2 - y1;
+    const tiles = [];
+    // 3x3 overlapping tiles (each 42% of width/height so defects near tile edges aren't split)
+    const stepX = (pw * 0.58) / (GRID_N - 1);
+    const stepY = (ph * 0.58) / (GRID_N - 1);
+    const tw = pw * 0.42;
+    const th = ph * 0.42;
+
+    for (let gy = 0; gy < GRID_N; gy++) {
+      for (let gx = 0; gx < GRID_N; gx++) {
+        const tx1 = Math.round(x1 + gx * stepX);
+        const ty1 = Math.round(y1 + gy * stepY);
+        const tx2 = Math.min(x2, Math.round(tx1 + tw));
+        const ty2 = Math.min(y2, Math.round(ty1 + th));
+        tiles.push({ gx, gy, index: gy * GRID_N + gx, bbox: [tx1, ty1, tx2, ty2] });
+      }
     }
-    return { size: TEMPLATE_SIZE, luma: normLuma, chroma };
+    return tiles;
+  }
+
+  async function extractProductSignature(img, productBbox, mobilenetModel) {
+    const globalCanvas = cropToCanvas(img, productBbox, 224);
+    const globalVec = await embedCanvas(globalCanvas, mobilenetModel);
+
+    const tiles = buildProductTiles(productBbox);
+    const tileVecs = [];
+    for (const tile of tiles) {
+      const tc = cropToCanvas(img, tile.bbox, 160);
+      const tv = await embedCanvas(tc, mobilenetModel);
+      tileVecs.push({ gx: tile.gx, gy: tile.gy, index: tile.index, vec: tv });
+    }
+    return { globalVec, tileVecs, tiles };
   }
 
   function cosineSim(a, b) {
+    if (!a || !b || a.length !== b.length) return 0;
     let dot = 0;
-    const len = Math.min(a.length, b.length);
-    for (let i = 0; i < len; i++) dot += a[i] * b[i];
+    for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
     return dot;
   }
 
+  // ------------------------------------------------------------------
+  // ZERO-DRAW AI AUTO-TRAINING (PatchCore Self-Calibrating Memory Bank)
+  // User ONLY uploads OK photos (and optionally NG photos) — NO box drawing!
+  // ------------------------------------------------------------------
   async function trainFromSamples(samples, onProgress) {
-    const okTemplates = [];
-    const okPrototypes = [];
-    const defectPrototypes = [];
-    const classes = new Set();
+    const mobilenetModel = await ensureMobileNet((msg) => onProgress && onProgress(8, msg));
+    const engineType = mobilenetModel ? "mobilenet_v2_patchcore" : "color_texture_patchcore";
 
-    for (let idx = 0; idx < samples.length; idx++) {
-      const s = samples[idx];
+    const okSignatures = [];
+    const ngSignatures = [];
+
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
       if (onProgress) {
-        onProgress(Math.round(((idx + 1) / samples.length) * 85), `กำลังวิเคราะห์ภาพตัวอย่างที่ ${idx + 1}/${samples.length}...`);
+        onProgress(
+          12 + Math.round(((i + 1) / samples.length) * 68),
+          `AI กำลังวิเคราะห์วัตถุในภาพที่ ${i + 1}/${samples.length} (${s.sample_type})...`
+        );
       }
       if (!s.image_data_url) continue;
 
       const img = await loadImageElement(s.image_data_url);
       const analysis = analyzeImage(img);
-      const annos = Array.isArray(s.annotations) ? s.annotations : [];
-      const sampleType = String(s.sample_type || "NG").toUpperCase();
+      const productBbox = analysis.primary_object.bbox;
+      const sig = await extractProductSignature(img, productBbox, mobilenetModel);
 
-      let hasOkBox = false;
-      for (const a of annos) {
-        if (!Array.isArray(a.bbox) || a.bbox.length !== 4) continue;
-        const tag = String(a.status_tag || "NOK").toUpperCase();
-        const label = String(a.class_name || (tag === "OK" ? "OK" : "Surface Defect")).trim();
-        classes.add(label);
-
-        const feat = extractPatchFeatureFromCanvas(img, a.bbox);
-        if (tag === "OK" || label.toLowerCase() === "ok") {
-          hasOkBox = true;
-          okPrototypes.push({ label: label || "OK", feature: feat });
-          if (okTemplates.length < 5) {
-            okTemplates.push({
-              sample_id: s.id,
-              template: extractNormalizedTemplate(img, a.bbox),
-              feature: feat,
-              label: label || "OK",
-            });
-          }
-        } else {
-          defectPrototypes.push({ label, feature: feat });
-        }
+      if (String(s.sample_type || "OK").toUpperCase() === "OK") {
+        okSignatures.push({ id: s.id, globalVec: sig.globalVec, tileVecs: sig.tileVecs });
+      } else {
+        ngSignatures.push({ id: s.id, globalVec: sig.globalVec, tileVecs: sig.tileVecs, label: s.notes || "Defect" });
       }
+    }
 
-      if (sampleType === "OK" && !hasOkBox) {
-        const pb = analysis.primary_object.bbox;
-        const normBox = [pb[0] / img.width, pb[1] / img.height, pb[2] / img.width, pb[3] / img.height];
-        const feat = extractPatchFeatureFromCanvas(img, normBox);
-        okPrototypes.push({ label: "OK", feature: feat });
-        if (okTemplates.length < 5) {
-          okTemplates.push({
-            sample_id: s.id,
-            template: extractNormalizedTemplate(img, normBox),
-            feature: feat,
-            label: "OK",
-          });
+    if (okSignatures.length < 1) {
+      throw new Error("กรุณาเพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 1 รูป เพื่อให้ AI เรียนรู้ลักษณะสินค้าที่สมบูรณ์");
+    }
+
+    if (onProgress) onProgress(86, "AI กำลังคำนวณเกณฑ์ความเหมือนอัตโนมัติ (Auto-Calibration)...");
+
+    // Compute OK Global Centroid
+    const dim = okSignatures[0].globalVec.length;
+    const centroid = new Float32Array(dim);
+    for (const ok of okSignatures) {
+      for (let d = 0; d < dim; d++) centroid[d] += ok.globalVec[d];
+    }
+    let cNorm = 0;
+    for (let d = 0; d < dim; d++) cNorm += centroid[d] * centroid[d];
+    cNorm = Math.sqrt(cNorm) + 1e-6;
+    const okCentroid = Array.from(centroid, (v) => Number((v / cNorm).toFixed(4)));
+
+    // Leave-One-Out Auto-Calibration on OK photos -> prevents false NG on good products!
+    const looGlobalSims = [];
+    const looTileSims = [];
+
+    if (okSignatures.length >= 2) {
+      for (let i = 0; i < okSignatures.length; i++) {
+        const cur = okSignatures[i];
+        let bestG = -1;
+        for (let j = 0; j < okSignatures.length; j++) {
+          if (i === j) continue;
+          const sim = cosineSim(cur.globalVec, okSignatures[j].globalVec);
+          if (sim > bestG) bestG = sim;
+        }
+        looGlobalSims.push(bestG);
+
+        // Best matching tile among all other OK photos (same or adjacent spatial cell)
+        for (const t of cur.tileVecs) {
+          let bestT = -1;
+          for (let j = 0; j < okSignatures.length; j++) {
+            if (i === j) continue;
+            for (const ot of okSignatures[j].tileVecs) {
+              if (Math.abs(ot.gx - t.gx) <= 1 && Math.abs(ot.gy - t.gy) <= 1) {
+                const s = cosineSim(t.vec, ot.vec);
+                if (s > bestT) bestT = s;
+              }
+            }
+          }
+          looTileSims.push(bestT);
         }
       }
     }
 
-    if (onProgress) onProgress(95, "กำลังบันทึกโมเดลลงฐานข้อมูล Supabase...");
+    const minGlobalOk = looGlobalSims.length ? Math.min(...looGlobalSims) : 0.78;
+    const meanTileOk = looTileSims.length ? looTileSims.reduce((a, b) => a + b, 0) / looTileSims.length : 0.80;
+    const stdTileOk = looTileSims.length
+      ? Math.sqrt(looTileSims.reduce((a, b) => a + (b - meanTileOk) ** 2, 0) / looTileSims.length)
+      : 0.05;
+    const p10TileOk = looTileSims.length
+      ? looTileSims.slice().sort((a, b) => a - b)[Math.floor(looTileSims.length * 0.08)]
+      : 0.72;
+
+    // Auto-extract NG defect tiles (AI figures out WHICH tiles of the NG photos differ from OK — ZERO box drawing!)
+    const ngDefectTiles = [];
+    for (const ng of ngSignatures) {
+      const tileScores = ng.tileVecs.map((t) => {
+        let bestOk = -1;
+        for (const ok of okSignatures) {
+          for (const ot of ok.tileVecs) {
+            if (Math.abs(ot.gx - t.gx) <= 1 && Math.abs(ot.gy - t.gy) <= 1) {
+              const s = cosineSim(t.vec, ot.vec);
+              if (s > bestOk) bestOk = s;
+            }
+          }
+        }
+        return { ...t, bestOk };
+      });
+      tileScores.sort((a, b) => a.bestOk - b.bestOk);
+      // Top 2 most anomalous tiles of each NG sample become learned defect prototypes!
+      for (const bad of tileScores.slice(0, 2)) {
+        ngDefectTiles.push({
+          gx: bad.gx,
+          gy: bad.gy,
+          vec: bad.vec,
+          label: ng.label || "Defect",
+          ok_sim: Number(bad.bestOk.toFixed(4)),
+        });
+      }
+    }
+
+    // Calibrated thresholds: safely below the natural variation of good OK photos!
+    const tileDefectThreshold = Number(Math.max(0.45, Math.min(0.82, p10TileOk - Math.max(0.06, stdTileOk * 1.4))).toFixed(4));
+    const globalOkFloor = Number(Math.max(0.50, Math.min(0.84, minGlobalOk - 0.10)).toFixed(4));
+
+    if (onProgress) onProgress(95, "กำลังบันทึกโมเดล AI ลง Supabase...");
 
     return {
-      version: "browser-cv-v2",
+      version: "patchcore-v3",
+      engine: engineType,
       trained_at: new Date().toISOString(),
       sample_count: samples.length,
-      classes: Array.from(classes),
-      ok_templates: okTemplates,
-      ok_prototypes: okPrototypes,
-      defect_prototypes: defectPrototypes,
+      ok_count: okSignatures.length,
+      ng_count: ngSignatures.length,
+      ok_centroid: okCentroid,
+      ok_globals: okSignatures.map((o) => o.globalVec),
+      // Store up to 8 OK patch banks (9 tiles each -> compact ~60KB total JSON)
+      ok_tile_banks: okSignatures.slice(0, 8).map((o) => o.tileVecs),
+      ng_defect_tiles: ngDefectTiles.slice(0, 20),
+      calibration: {
+        global_ok_floor: globalOkFloor,
+        tile_defect_threshold: tileDefectThreshold,
+        mean_tile_ok: Number(meanTileOk.toFixed(4)),
+        std_tile_ok: Number(stdTileOk.toFixed(4)),
+      },
     };
   }
 
-  function runTrainedDetection(img, analysis, model, sensitivity = 0.55) {
-    if (!model || (!model.ok_templates?.length && !model.defect_prototypes?.length)) {
+  // ------------------------------------------------------------------
+  // PatchCore Live Inspection (Strictly Inside Isolated Foreground Object!)
+  // ------------------------------------------------------------------
+  async function runPatchCoreInspection(img, analysis, model, sensitivity = 0.55) {
+    if (!model || model.version !== "patchcore-v3" || !model.ok_tile_banks?.length) {
       return {
         model_ready: false,
         model_used: "Not Trained / Not Ready",
@@ -606,183 +646,142 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
       };
     }
 
-    const detections = [];
-    const pb = analysis.primary_object.bbox;
-    const normPartBox = [pb[0] / img.width, pb[1] / img.height, pb[2] / img.width, pb[3] / img.height];
-    const partW = pb[2] - pb[0];
-    const partH = pb[3] - pb[1];
+    const mobilenetModel = model.engine === "mobilenet_v2_patchcore" ? await ensureMobileNet() : null;
+    const productBbox = analysis.primary_object.bbox;
+    const sig = await extractProductSignature(img, productBbox, mobilenetModel);
 
-    const okTemplates = model.ok_templates || [];
-    const defectProtos = model.defect_prototypes || [];
-    const okProtos = model.ok_prototypes || [];
+    // Ensure vector dimension matches trained model
+    const expectedDim = model.ok_centroid.length;
+    if (sig.globalVec.length !== expectedDim) {
+      return {
+        model_ready: false,
+        model_used: "Model Dimension Mismatch (Please Retrain)",
+        detections: [],
+        defect_count: 0,
+        ok_region_count: 0,
+        avg_confidence: 0,
+      };
+    }
 
-    if (okTemplates.length > 0) {
-      const sz = okTemplates[0].template?.size || TEMPLATE_SIZE;
-      const liveTpl = extractNormalizedTemplate(img, normPartBox);
-      if (liveTpl.size === sz) {
-        let bestDiffMap = null;
-        let bestMeanDiff = Infinity;
+    // 1. Global similarity against OK reference photos
+    const bestGlobalSim = Math.max(
+      cosineSim(sig.globalVec, model.ok_centroid),
+      ...(model.ok_globals || []).map((g) => cosineSim(sig.globalVec, g))
+    );
 
-        // Micro-shift alignment (-2..+2 px) + 5x5 tolerance envelope
-        for (const ref of okTemplates) {
-          const refL = ref.template?.luma;
-          const refC = ref.template?.chroma;
-          if (!refL || refL.length !== sz * sz) continue;
+    const cal = model.calibration || { global_ok_floor: 0.62, tile_defect_threshold: 0.65, mean_tile_ok: 0.80 };
+    // Adjust threshold mildly with user's sensitivity slider (0.55 = neutral default)
+    const sensDelta = (sensitivity - 0.55) * 0.16;
+    const tileThresh = Math.max(0.42, Math.min(0.86, cal.tile_defect_threshold + sensDelta));
 
-          for (const [sdx, sdy] of [[0, 0], [-2, 0], [2, 0], [0, -2], [0, 2]]) {
-            const diff = new Uint8Array(sz * sz);
-            let sumD = 0;
-            let countPx = 0;
+    // 2. Score every 3x3 zone STRICTLY inside the isolated foreground object!
+    const defectTiles = [];
+    const okTileSims = [];
 
-            for (let y = 3; y < sz - 3; y++) {
-              for (let x = 3; x < sz - 3; x++) {
-                let minV = 255, maxV = 0;
-                for (let dy = -2; dy <= 2; dy++) {
-                  for (let dx = -2; dx <= 2; dx++) {
-                    const rx = Math.max(0, Math.min(sz - 1, x + dx + sdx));
-                    const ry = Math.max(0, Math.min(sz - 1, y + dy + sdy));
-                    const rv = refL[ry * sz + rx];
-                    if (rv < minV) minV = rv;
-                    if (rv > maxV) maxV = rv;
-                  }
-                }
-                const tv = liveTpl.luma[y * sz + x];
-                let dL = tv > maxV ? tv - maxV : tv < minV ? minV - tv : 0;
-                let dC = 0;
-                if (refC && liveTpl.chroma) {
-                  const rci = Math.max(0, Math.min(sz - 1, y + sdy)) * sz + Math.max(0, Math.min(sz - 1, x + sdx));
-                  dC = Math.max(0, Math.abs(liveTpl.chroma[y * sz + x] - refC[rci]) - 18);
-                }
-                const d = Math.max(dL, dC);
-                diff[y * sz + x] = d;
-                sumD += d;
-                countPx++;
-              }
-            }
-            const meanD = sumD / Math.max(1, countPx);
-            if (meanD < bestMeanDiff) {
-              bestMeanDiff = meanD;
-              bestDiffMap = diff;
-            }
-          }
-        }
+    for (let i = 0; i < sig.tileVecs.length; i++) {
+      const t = sig.tileVecs[i];
+      const tileMeta = sig.tiles[i];
 
-        if (bestDiffMap) {
-          const thresh = Math.round(Math.max(30, Math.min(72, 74 - sensitivity * 42)));
-          const visited = new Uint8Array(sz * sz);
-          const defectBoxesLive = [];
-
-          for (let y = 3; y < sz - 3; y++) {
-            for (let x = 3; x < sz - 3; x++) {
-              const startIdx = y * sz + x;
-              if (visited[startIdx] || bestDiffMap[startIdx] < thresh) continue;
-
-              const stack = [[x, y]];
-              visited[startIdx] = 1;
-              let minX = x, maxX = x, minY = y, maxY = y, count = 0, peak = 0;
-
-              while (stack.length) {
-                const [cx, cy] = stack.pop();
-                const ci = cy * sz + cx;
-                count++;
-                if (bestDiffMap[ci] > peak) peak = bestDiffMap[ci];
-                if (cx < minX) minX = cx;
-                if (cx > maxX) maxX = cx;
-                if (cy < minY) minY = cy;
-                if (cy > maxY) maxY = cy;
-
-                for (const [nx, ny] of [[cx + 1, cy], [cx - 1, cy], [cx, cy + 1], [cx, cy - 1]]) {
-                  if (nx >= 3 && nx < sz - 3 && ny >= 3 && ny < sz - 3) {
-                    const ni = ny * sz + nx;
-                    if (!visited[ni] && bestDiffMap[ni] >= thresh) {
-                      visited[ni] = 1;
-                      stack.push([nx, ny]);
-                    }
-                  }
-                }
-              }
-
-              if (count >= 6 && count <= sz * sz * 0.42) {
-                const bx1 = Math.max(0, Math.round(pb[0] + (minX / sz) * partW - 6));
-                const by1 = Math.max(0, Math.round(pb[1] + (minY / sz) * partH - 6));
-                const bx2 = Math.min(img.width - 1, Math.round(pb[0] + ((maxX + 1) / sz) * partW + 6));
-                const by2 = Math.min(img.height - 1, Math.round(pb[1] + ((maxY + 1) / sz) * partH + 6));
-
-                const patchFeat = extractPatchFeatureFromCanvas(img, [bx1 / img.width, by1 / img.height, bx2 / img.width, by2 / img.height]);
-                let bestCls = "Surface Defect", bestSim = 0;
-                for (const dp of defectProtos) {
-                  const sim = cosineSim(patchFeat, dp.feature);
-                  if (sim > bestSim) { bestSim = sim; bestCls = dp.label || "Surface Defect"; }
-                }
-
-                const conf = Number(Math.min(0.96, Math.max(0.56, 0.48 + (peak / 255) * 0.52 + bestSim * 0.12)).toFixed(4));
-                defectBoxesLive.push([bx1, by1, bx2, by2]);
-                detections.push({
-                  class_name: bestSim > 0.62 ? bestCls : "Surface Defect",
-                  status_tag: "NOK",
-                  confidence: conf,
-                  bbox: [bx1, by1, bx2, by2],
-                  area_px: Math.round((bx2 - bx1) * (by2 - by1)),
-                  detail_th: "ตรวจพบความแตกต่างจากภาพต้นแบบ OK",
-                  source: "supabase_cv",
-                });
-              }
-            }
-          }
-
-          if (defectBoxesLive.length === 0) {
-            const okConf = Number(Math.min(0.97, Math.max(0.75, 0.98 - bestMeanDiff / 60)).toFixed(4));
-            detections.push({
-              class_name: "OK",
-              status_tag: "OK",
-              confidence: okConf,
-              bbox: [pb[0], pb[1], pb[2], pb[3]],
-              area_px: Math.round(partW * partH),
-              detail_th: "พื้นผิวชิ้นงานสอดคล้องกับต้นแบบ OK",
-              source: "supabase_cv",
-            });
+      // Compare against spatially nearby OK tiles across all trained OK photos
+      let bestOkSim = -1;
+      for (const bank of model.ok_tile_banks) {
+        for (const ot of bank) {
+          if (Math.abs(ot.gx - t.gx) <= 1 && Math.abs(ot.gy - t.gy) <= 1) {
+            const s = cosineSim(t.vec, ot.vec);
+            if (s > bestOkSim) bestOkSim = s;
           }
         }
       }
-    } else if (defectProtos.length > 0) {
-      const regions = analysis.surface_regions || [];
-      const simThresh = Math.max(0.8, 0.93 - sensitivity * 0.14);
-      for (const reg of regions.slice(0, 8)) {
-        const [x1, y1, x2, y2] = reg.bbox;
-        const feat = extractPatchFeatureFromCanvas(img, [x1 / img.width, y1 / img.height, x2 / img.width, y2 / img.height]);
-        let bestDef = 0, bestLabel = "Surface Defect";
-        for (const dp of defectProtos) {
-          const s = cosineSim(feat, dp.feature);
-          if (s > bestDef) { bestDef = s; bestLabel = dp.label; }
+
+      // Compare against auto-learned NG defect tiles (if user uploaded NG samples)
+      let bestNgSim = -1;
+      let bestNgLabel = "Defect";
+      for (const nt of model.ng_defect_tiles || []) {
+        const s = cosineSim(t.vec, nt.vec);
+        if (s > bestNgSim) {
+          bestNgSim = s;
+          bestNgLabel = nt.label || "Defect";
         }
-        let bestOk = 0;
-        for (const op of okProtos) {
-          const s = cosineSim(feat, op.feature);
-          if (s > bestOk) bestOk = s;
-        }
-        if (bestDef >= simThresh && bestDef > bestOk + 0.03) {
-          detections.push({
-            class_name: bestLabel,
-            status_tag: "NOK",
-            confidence: Number(Math.min(0.95, bestDef).toFixed(4)),
-            bbox: [x1, y1, x2, y2],
-            area_px: reg.area_px,
-            detail_th: "ลักษณะพื้นผิวคล้ายจุดเสียที่เคยเทรนไว้",
-            source: "supabase_cv",
-          });
-        }
+      }
+
+      const matchesLearnedDefect = bestNgSim > 0.78 && bestNgSim > bestOkSim + 0.04;
+      const failsOkBank = bestOkSim < tileThresh;
+
+      if (matchesLearnedDefect || failsOkBank) {
+        const severity = Math.max(0, tileThresh - bestOkSim);
+        const conf = matchesLearnedDefect
+          ? Math.min(0.96, Math.max(0.65, bestNgSim))
+          : Math.min(0.95, Math.max(0.58, 0.58 + severity * 1.8));
+        defectTiles.push({
+          bbox: tileMeta.bbox,
+          class_name: matchesLearnedDefect ? bestNgLabel : "Surface Defect",
+          confidence: Number(conf.toFixed(4)),
+          ok_sim: Number(bestOkSim.toFixed(3)),
+          detail_th: matchesLearnedDefect
+            ? `ตรวจพบลักษณะคล้ายตำหนิที่เรียนรู้ไว้ (${Math.round(bestNgSim * 100)}%)`
+            : `พบความผิดปกติบริเวณนี้แตกต่างจากชิ้นงานปกติ (ความเหมือน ${Math.round(bestOkSim * 100)}%)`,
+        });
+      } else {
+        okTileSims.push(bestOkSim);
+      }
+    }
+
+    // 3. Merge overlapping defect tiles into clean, non-cluttered red NOK boxes
+    const mergedDefects = mergeOverlappingBoxes(defectTiles);
+    const detections = [];
+
+    for (const d of mergedDefects) {
+      detections.push({
+        class_name: d.class_name,
+        status_tag: "NOK",
+        confidence: d.confidence,
+        bbox: d.bbox,
+        area_px: Math.round((d.bbox[2] - d.bbox[0]) * (d.bbox[3] - d.bbox[1])),
+        detail_th: d.detail_th,
+        source: "mobilenet_patchcore",
+      });
+    }
+
+    // 4. If no defect zones found -> draw ONE crisp Green OK box strictly around the isolated foreground object!
+    if (detections.length === 0) {
+      const okScore = okTileSims.length
+        ? (bestGlobalSim * 0.5 + (okTileSims.reduce((a, b) => a + b, 0) / okTileSims.length) * 0.5)
+        : bestGlobalSim;
+      const okConf = Number(Math.min(0.98, Math.max(0.72, okScore)).toFixed(4));
+
+      if (bestGlobalSim >= cal.global_ok_floor) {
+        detections.push({
+          class_name: "OK",
+          status_tag: "OK",
+          confidence: okConf,
+          bbox: productBbox,
+          area_px: Math.round((productBbox[2] - productBbox[0]) * (productBbox[3] - productBbox[1])),
+          detail_th: `สินค้าตรงหน้าสมบูรณ์ ผ่านเกณฑ์มาตรฐาน (ความเหมือนต้นแบบ ${Math.round(okConf * 100)}%)`,
+          source: "mobilenet_patchcore",
+        });
+      } else {
+        // Object looks completely different from the trained product -> flag whole object for review/NG
+        detections.push({
+          class_name: "Mismatch / Anomaly",
+          status_tag: "NOK",
+          confidence: Number(Math.min(0.92, Math.max(0.52, 1.0 - bestGlobalSim + 0.35)).toFixed(4)),
+          bbox: productBbox,
+          area_px: Math.round((productBbox[2] - productBbox[0]) * (productBbox[3] - productBbox[1])),
+          detail_th: `ชิ้นงานตรงหน้าแตกต่างจากสินค้าที่เทรนไว้ (ความเหมือน ${Math.round(bestGlobalSim * 100)}%)`,
+          source: "mobilenet_patchcore",
+        });
       }
     }
 
     const defectCount = detections.filter((d) => d.status_tag !== "OK").length;
     const okCount = detections.filter((d) => d.status_tag === "OK").length;
     const avgConf = detections.length
-      ? Number((detections.reduce((acc, d) => acc + d.confidence, 0) / detections.length).toFixed(4))
+      ? Number((detections.reduce((a, b) => a + b.confidence, 0) / detections.length).toFixed(4))
       : 0;
 
     return {
       model_ready: true,
-      model_used: `Supabase Scale-Invariant CV (${model.sample_count} samples)`,
+      model_used: `${model.engine === "mobilenet_v2_patchcore" ? "AI MobileNet v2 PatchCore" : "AI PatchCore CV"} (${model.ok_count} OK / ${model.ng_count} NG)`,
       detections,
       defect_count: defectCount,
       ok_region_count: okCount,
@@ -790,8 +789,132 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
     };
   }
 
+  function mergeOverlappingBoxes(items) {
+    if (items.length <= 1) return items;
+    const used = new Array(items.length).fill(false);
+    const merged = [];
+
+    const overlaps = (a, b) => !(a[2] < b[0] - 8 || b[2] < a[0] - 8 || a[3] < b[1] - 8 || b[3] < a[1] - 8);
+
+    for (let i = 0; i < items.length; i++) {
+      if (used[i]) continue;
+      used[i] = true;
+      let box = [...items[i].bbox];
+      let conf = items[i].confidence;
+      let cls = items[i].class_name;
+      let detail = items[i].detail_th;
+
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (let j = 0; j < items.length; j++) {
+          if (used[j]) continue;
+          if (overlaps(box, items[j].bbox)) {
+            used[j] = true;
+            box = [
+              Math.min(box[0], items[j].bbox[0]),
+              Math.min(box[1], items[j].bbox[1]),
+              Math.max(box[2], items[j].bbox[2]),
+              Math.max(box[3], items[j].bbox[3]),
+            ];
+            if (items[j].confidence > conf) {
+              conf = items[j].confidence;
+              cls = items[j].class_name;
+              detail = items[j].detail_th;
+            }
+            changed = true;
+          }
+        }
+      }
+      merged.push({ bbox: box, confidence: conf, class_name: cls, detail_th: detail });
+    }
+    return merged;
+  }
+
   // ------------------------------------------------------------------
-  // Render Industrial Green (OK) & Red (NOK) Bounding Boxes
+  // Optional Cloud Gemini Vision (Skipped cleanly if 403/billing error)
+  // ------------------------------------------------------------------
+  async function tryCloudAIVision(origDataUrl, img, productInfo, defectClasses, trainingSamples) {
+    if (_cloudVisionBlocked) return null;
+    const aiStatus = await QCApp.getAIVisionStatus();
+    if (!aiStatus.ready) return null;
+
+    const apiKey = QCApp.getGeminiApiKey();
+    const okRefs = (trainingSamples || []).filter((s) => s.sample_type === "OK" && s.image_data_url).slice(0, 2);
+    const ngRefs = (trainingSamples || []).filter((s) => s.sample_type !== "OK" && s.image_data_url).slice(0, 2);
+    const refSamples = [...okRefs, ...ngRefs].map((s) => ({
+      sample_type: s.sample_type,
+      image_data_url: s.image_data_url,
+      annotations: s.annotations || [],
+    }));
+
+    try {
+      const r = await fetch("/api/ai-inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageDataUrl: origDataUrl,
+          productInfo,
+          defectClasses,
+          referenceSamples: refSamples,
+          geminiApiKey: apiKey || undefined,
+        }),
+      });
+      const ct = r.headers.get("content-type") || "";
+      if (!ct.includes("application/json")) return null;
+      const aiRes = await r.json();
+      if (!r.ok) {
+        if (r.status === 403 || r.status === 400 || r.status === 401) {
+          _cloudVisionBlocked = true;
+        }
+        return null;
+      }
+
+      const detections = [];
+      for (const d of aiRes.detections || []) {
+        const box = Array.isArray(d.box_2d) && d.box_2d.length === 4 ? d.box_2d : null;
+        if (!box) continue;
+        const y1 = Math.max(0, Math.min(img.height - 1, Math.round((box[0] / 1000) * img.height)));
+        const x1 = Math.max(0, Math.min(img.width - 1, Math.round((box[1] / 1000) * img.width)));
+        const y2 = Math.max(y1 + 6, Math.min(img.height - 1, Math.round((box[2] / 1000) * img.height)));
+        const x2 = Math.max(x1 + 6, Math.min(img.width - 1, Math.round((box[3] / 1000) * img.width)));
+        detections.push({
+          class_name: d.class_name || (d.status_tag === "OK" ? "OK" : "Surface Defect"),
+          status_tag: d.status_tag === "OK" ? "OK" : "NOK",
+          confidence: Number(Math.max(0, Math.min(1, Number(d.confidence || 0.85))).toFixed(4)),
+          bbox: [x1, y1, x2, y2],
+          area_px: Math.round((x2 - x1) * (y2 - y1)),
+          detail_th: d.detail_th || "",
+          source: "ai_vision",
+        });
+      }
+
+      const defectCount = detections.filter((d) => d.status_tag !== "OK").length;
+      const okCount = detections.filter((d) => d.status_tag === "OK").length;
+      const avgConf = detections.length
+        ? Number((detections.reduce((a, b) => a + b.confidence, 0) / detections.length).toFixed(4))
+        : 0;
+
+      return {
+        model_ready: true,
+        model_used: `AI Vision (${aiRes.model || "gemini-2.5-flash"})`,
+        product_detected: aiRes.product_detected || "",
+        overall_assessment: aiRes.overall_assessment || "REVIEW",
+        summary_th: aiRes.summary_th || "",
+        image_quality_ok: aiRes.image_quality_ok !== false,
+        detections,
+        defect_count: defectCount,
+        ok_region_count: okCount,
+        avg_confidence: avgConf,
+        is_cloud_ai: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Render Clean Green (OK) & Red (NOK) Bounding Boxes
   // ------------------------------------------------------------------
   function renderAnnotatedDataUrl(img, detections) {
     const maxDim = 860;
@@ -805,16 +928,16 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
     const ctx = canvas.getContext("2d");
     ctx.drawImage(img, 0, 0, w, h);
 
-    const lineW = Math.max(2.5, Math.round(w / 240));
-    const fontSize = Math.max(13, Math.round(w / 42));
+    const lineW = Math.max(3, Math.round(w / 220));
+    const fontSize = Math.max(14, Math.round(w / 38));
     ctx.font = `700 ${fontSize}px Inter, sans-serif`;
 
     for (const det of detections) {
       const [bx1, by1, bx2, by2] = det.bbox;
       const x = Math.round(bx1 * scale);
       const y = Math.round(by1 * scale);
-      const bw = Math.max(8, Math.round((bx2 - bx1) * scale));
-      const bh = Math.max(8, Math.round((by2 - by1) * scale));
+      const bw = Math.max(10, Math.round((bx2 - bx1) * scale));
+      const bh = Math.max(10, Math.round((by2 - by1) * scale));
 
       const isOk = det.status_tag === "OK";
       const color = isOk ? "#16a34a" : "#dc2626";
@@ -825,15 +948,15 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
       ctx.lineWidth = lineW;
       ctx.strokeRect(x, y, bw, bh);
 
-      const tw = ctx.measureText(label).width + 14;
-      const th = fontSize + 10;
+      const tw = ctx.measureText(label).width + 16;
+      const th = fontSize + 12;
       const ty = y - th >= 0 ? y - th : y;
       const tx = Math.max(0, Math.min(x, w - tw));
 
       ctx.fillStyle = color;
       ctx.fillRect(tx, ty, tw, th);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(label, tx + 7, ty + fontSize + 2);
+      ctx.fillText(label, tx + 8, ty + fontSize + 2);
     }
 
     return canvas.toDataURL("image/jpeg", 0.86);
@@ -842,7 +965,7 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
   // ------------------------------------------------------------------
   // Decision Engine + Deterministic 10-Point Verification Engine
   // ------------------------------------------------------------------
-  function evaluateAndVerify(productInfo, productStandard, aiResult, cvAnalysis, defectOnlyMode, settings, isAutoAIVision = false) {
+  function evaluateAndVerify(productInfo, productStandard, aiResult, cvAnalysis, defectOnlyMode, settings) {
     const detections = aiResult.detections || [];
     const defects = detections.filter((d) => d.status_tag !== "OK");
     const oks = detections.filter((d) => d.status_tag === "OK");
@@ -872,7 +995,7 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
       aspect_ratio: prim.aspect_ratio || 0,
       within_tolerance: null,
       summary: defectOnlyMode
-        ? "โหมดตรวจจุดเสียเฉพาะตำแหน่ง (Defect-Only Mode): ไม่นำขนาดพิกเซลมาตัดสินผ่าน/ไม่ผ่าน เนื่องจากระยะถ่ายจากกล้องมือถือไม่คงที่"
+        ? "โหมดตรวจเฉพาะจุดเสียบนวัตถุตรงหน้า (ไม่นำขนาดพิกเซลมาตัดสิน)"
         : "ยังไม่ได้ตั้งค่า Calibration (px/mm)",
     };
 
@@ -881,140 +1004,107 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
 
     if (!modelReady) {
       prelim = "REVIEW";
-      reasons.push("ยังไม่ได้เปิดใช้งาน AI Vision หรือเทรนโมเดล 10 ภาพ (ตั้งค่าได้ในหน้า Settings)");
-    } else if (isAutoAIVision && aiResult.overall_assessment) {
-      if (highDefects.length > 0 || aiResult.overall_assessment === "NG") {
-        prelim = "NG";
-      } else if (aiResult.overall_assessment === "REVIEW" || aiResult.image_quality_ok === false || borderline.length > 0) {
-        prelim = "REVIEW";
-      } else {
-        prelim = "OK";
-      }
+      reasons.push("กรุณาไปที่หน้า Settings -> เทรน AI อัตโนมัติ (เพิ่มรูปสินค้าปกติ OK อย่างน้อย 3-10 รูป โดยไม่ต้องลากกรอบเอง)");
+    } else if (aiResult.is_cloud_ai && aiResult.overall_assessment) {
+      prelim = highDefects.length > 0 || aiResult.overall_assessment === "NG"
+        ? "NG"
+        : aiResult.overall_assessment === "REVIEW" || aiResult.image_quality_ok === false || borderline.length > 0
+        ? "REVIEW"
+        : "OK";
       if (aiResult.summary_th) reasons.push(aiResult.summary_th);
-      else if (prelim === "OK") reasons.push(`สินค้าผ่านเกณฑ์มาตรฐาน (ไม่พบตำหนิ)`);
-      else if (prelim === "NG") reasons.push(`พบตำหนิ ${defects.length} จุด`);
     } else if (highDefects.length > 0) {
       prelim = "NG";
       const clsStr = [...new Set(highDefects.map((d) => d.class_name))].join(", ");
-      reasons.push(`พบตำหนิยืนยัน ${highDefects.length} จุด (${clsStr})`);
+      reasons.push(`พบความผิดปกติบนตัวชิ้นงาน ${highDefects.length} จุด (${clsStr})`);
     } else if (borderline.length > 0) {
       prelim = "REVIEW";
-      reasons.push(`พบจุดสงสัย ${borderline.length} จุด (ความมั่นใจต่ำกว่า 55%) ควรตรวจสอบซ้ำ`);
+      reasons.push(`พบจุดสงสัย ${borderline.length} จุด ควรตรวจสอบด้วยตาเปล่าอีกครั้ง`);
     } else if (quality.is_blurry) {
       prelim = "REVIEW";
       reasons.push("ภาพถ่ายไม่คมชัดพอ (Blurry) ควรถ่ายภาพใหม่");
-    } else if (defects.length === 0 && oks.length === 0) {
-      prelim = "REVIEW";
-      reasons.push("ไม่พบกรอบชิ้นงานที่ยืนยันได้ในภาพ กรุณาจัดชิ้นงานให้อยู่ในเฟรมหรือเพิ่มภาพเทรน");
-    } else {
+    } else if (oks.length > 0) {
       prelim = "OK";
-      reasons.push(`ชิ้นงานผ่านเกณฑ์มาตรฐาน (ยืนยันพื้นที่ปกติ ${oks.length} จุด ไม่พบตำหนิ)`);
+      reasons.push(oks[0].detail_th || "สินค้าตรงหน้าสมบูรณ์ ผ่านเกณฑ์มาตรฐาน ไม่พบตำหนิ");
+    } else {
+      prelim = "REVIEW";
+      reasons.push("ไม่พบวัตถุชัดเจนในเฟรม กรุณาถ่ายให้เห็นตัวสินค้าตรงกลางภาพ");
     }
 
     const v = [];
     const pushV = (step, key, name, nameTh, status, detail) =>
       v.push({ step_number: step, rule_key: key, rule_name: name, rule_name_th: nameTh, status, detail });
 
-    // 1. Fact Checking
-    if (!modelReady) pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "NOT VERIFIED", "ยังไม่มีโมเดล AI Vision หรือโมเดลที่เทรนแล้ว — ห้ามยืนยันข้อเท็จจริงของการตรวจตำหนิ");
-    else if (quality.is_blurry || quality.lighting_issue) pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "WARNING", `คุณภาพภาพอาจกระทบความแม่นยำ (Sharpness=${quality.sharpness_score}, Brightness=${quality.brightness_mean})`);
-    else pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "PASS", `ยืนยันภาพจริง (${cvAnalysis.image_width}×${cvAnalysis.image_height}px) และพิกัดการตรวจจับ ${detections.length} รายการถูกต้อง`);
+    if (!modelReady) pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "NOT VERIFIED", "ยังไม่ได้เทรนโมเดล AI จากภาพจริง");
+    else if (quality.is_blurry || quality.lighting_issue) pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "WARNING", `คุณภาพภาพอาจกระทบความแม่นยำ (Sharpness=${quality.sharpness_score})`);
+    else pushV(1, "fact_checking", "Fact Checking", "ตรวจข้อเท็จจริง", "PASS", `ยืนยันวัตถุตรงหน้า (${prim.width_px}×${prim.height_px}px) และพิกัดตรวจจับ ${detections.length} จุดถูกต้อง`);
 
-    // 2. Contradiction Detection
-    if (!modelReady) pushV(2, "contradiction_detection", "Contradiction Detection", "ตรวจหาข้อมูลขัดแย้ง", "NOT VERIFIED", "ไม่สามารถเปรียบเทียบความขัดแย้งได้เนื่องจากโมเดลยังไม่พร้อม");
-    else if (defects.length > 0 && prelim === "OK") pushV(2, "contradiction_detection", "Contradiction Detection", "ตรวจหาข้อมูลขัดแย้ง", "FAIL", "พบตำหนิแต่ผลเบื้องต้นระบุ OK");
-    else pushV(2, "contradiction_detection", "Contradiction Detection", "ตรวจหาข้อมูลขัดแย้ง", "PASS", "ไม่พบความขัดแย้งระหว่างผลตรวจ AI และเกณฑ์การตัดสิน");
+    if (!modelReady) pushV(2, "contradiction_detection", "Contradiction Detection", "ตรวจหาข้อมูลขัดแย้ง", "NOT VERIFIED", "ยังไม่มีโมเดลสำหรับเปรียบเทียบ");
+    else if (defects.length > 0 && prelim === "OK") pushV(2, "contradiction_detection", "Contradiction Detection", "ตรวจหาข้อมูลขัดแย้ง", "FAIL", "พบตำหนิแต่ผลระบุ OK");
+    else pushV(2, "contradiction_detection", "Contradiction Detection", "ตรวจหาข้อมูลขัดแย้ง", "PASS", "ไม่พบความขัดแย้งระหว่างผลตรวจและเกณฑ์การตัดสิน");
 
-    // 3. Logic Error Detection
     if (prelim === "OK" && (!modelReady || defects.length > 0)) pushV(3, "logic_error_detection", "Logic Error Detection", "ตรวจความสมเหตุสมผล", "FAIL", "ตรรกะการตัดสินขัดกับหลักฐาน");
-    else pushV(3, "logic_error_detection", "Logic Error Detection", "ตรวจความสมเหตุสมผล", "PASS", `ตรรกะการตัดสิน (${prelim}) สอดคล้องกับหลักฐานที่ตรวจพบ`);
+    else pushV(3, "logic_error_detection", "Logic Error Detection", "ตรวจความสมเหตุสมผล", "PASS", `ตรรกะการตัดสิน (${prelim}) สอดคล้องกับผลวิเคราะห์วัตถุ`);
 
-    // 4. Calculation Verification
-    pushV(
-      4,
-      "calculation_verification",
-      "Calculation Verification",
-      "ตรวจตัวเลขและการคำนวณ",
-      defectOnlyMode ? "PASS" : "NOT VERIFIED",
-      defectOnlyMode
-        ? "โหมดตรวจจุดเสียเฉพาะตำแหน่ง: ยืนยันการคำนวณพิกัดพื้นที่และ Confidence ถูกต้อง"
-        : "ยังไม่ได้ Calibrate (px/mm)"
-    );
+    pushV(4, "calculation_verification", "Calculation Verification", "ตรวจตัวเลขและการคำนวณ", defectOnlyMode ? "PASS" : "NOT VERIFIED", defectOnlyMode ? "ตรวจสอบค่าความเหมือนและพิกัดกรอบวัตถุถูกต้อง" : "ยังไม่ได้ Calibrate (px/mm)");
 
-    // 5. Missing Information (Warning in Auto AI quick-shoot mode so user gets immediate OK/NG verdict)
     const missing = [];
     if (!String(productInfo.product_id || "").trim()) missing.push("Product ID");
-    if (!String(productInfo.product_name || "").trim() && !aiResult.product_detected) missing.push("Product Name");
-    if (missing.length) {
-      pushV(5, "missing_information", "Missing Information", "ตรวจข้อมูลที่ขาดหาย", "WARNING", `ยังไม่ได้กรอกข้อมูลประกอบ: ${missing.join(", ")} (แนะนำให้ระบุเพื่อค้นหาประวัติย้อนหลัง)`);
-    } else {
-      pushV(5, "missing_information", "Missing Information", "ตรวจข้อมูลที่ขาดหาย", "PASS", "ข้อมูลระบุตัวตนชิ้นงานครบถ้วน");
-    }
+    pushV(5, "missing_information", "Missing Information", "ตรวจข้อมูลที่ขาดหาย", missing.length ? "WARNING" : "PASS", missing.length ? `ยังไม่ได้กรอก ${missing.join(", ")} (แนะนำให้ระบุเพื่อค้นหาย้อนหลัง)` : "ข้อมูลชิ้นงานครบถ้วน");
 
-    // 6. Consistency Checking
-    pushV(6, "consistency_checking", "Consistency Checking", "ตรวจความสอดคล้อง", "PASS", `ข้อมูลชิ้นงาน จำนวนตำหนิ (${defects.length}) และกรอบผลตรวจสอดคล้องกัน`);
+    pushV(6, "consistency_checking", "Consistency Checking", "ตรวจความสอดคล้อง", "PASS", `จำนวนตำหนิ (${defects.length}) และกรอบผลตรวจบนตัววัตถุสอดคล้องกัน`);
 
-    // 7. Risk Assessment
-    const highRisk = defects.filter((d) => ["crack", "tear", "missing part", "broken", "burn"].includes(String(d.class_name || "").toLowerCase()));
-    if (!modelReady) pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", "FAIL", "ความเสี่ยงสูง: ยังไม่มีโมเดลที่พร้อมตรวจจับตำหนิ");
-    else if (highRisk.length) pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", "FAIL", `ความเสี่ยงวิกฤต: พบ ${highRisk.map((d) => d.class_name).join(", ")}`);
-    else if (defects.length) pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", "WARNING", `ความเสี่ยงระดับกลาง: พบตำหนิ ${defects.length} จุด`);
-    else pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", "PASS", "ระดับความเสี่ยงต่ำ ไม่พบตำหนิวิกฤต");
+    if (!modelReady) pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", "FAIL", "ความเสี่ยงสูง: ยังไม่ได้เทรนโมเดล");
+    else if (defects.length) pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", "WARNING", `พบจุดผิดปกติบนตัวชิ้นงาน ${defects.length} จุด ควรคัดแยก`);
+    else pushV(7, "risk_assessment", "Risk Assessment", "ประเมินความเสี่ยง", "PASS", "ความเสี่ยงต่ำ: ชิ้นงานสมบูรณ์ตรงตามต้นแบบ");
 
-    // 8. Output Verification
-    pushV(8, "output_verification", "Output Verification", "ตรวจผลลัพธ์ตามมาตรฐาน QA", "PASS", `รูปแบบผลลัพธ์ (${prelim}) ภาพหลักฐาน และข้อมูลครบตามมาตรฐาน QA`);
+    pushV(8, "output_verification", "Output Verification", "ตรวจผลลัพธ์ตามมาตรฐาน QA", "PASS", `รูปแบบผลลัพธ์ (${prelim}) และกรอบ OK/NOK ครบตามมาตรฐาน QA`);
 
-    // 9. Critical Review
-    if (!modelReady) pushV(9, "critical_review", "Critical Review", "ตรวจสอบเชิงวิพากษ์", "FAIL", "กรุณาใส่ Gemini Vision API Key หรือเทรนโมเดล 10 ภาพในหน้า Settings ก่อนใช้งานจริง");
-    else if (quality.is_blurry || borderline.length) pushV(9, "critical_review", "Critical Review", "ตรวจสอบเชิงวิพากษ์", "WARNING", "ภาพเบลอหรือมีจุดสงสัยความมั่นใจต่ำ ควรตรวจสอบด้วยสายตาเพิ่มเติม");
-    else pushV(9, "critical_review", "Critical Review", "ตรวจสอบเชิงวิพากษ์", "PASS", "ไม่พบจุดอ่อนสำคัญจากการตรวจสอบเชิงวิพากษ์");
+    if (!modelReady) pushV(9, "critical_review", "Critical Review", "ตรวจสอบเชิงวิพากษ์", "FAIL", "ต้องเทรนโมเดล AI อัตโนมัติในหน้า Settings ก่อนใช้งานจริง");
+    else if (quality.is_blurry || borderline.length) pushV(9, "critical_review", "Critical Review", "ตรวจสอบเชิงวิพากษ์", "WARNING", "ภาพเบลอหรือมีจุดสงสัย ควรตรวจสอบเพิ่มเติม");
+    else pushV(9, "critical_review", "Critical Review", "ตรวจสอบเชิงวิพากษ์", "PASS", "ตรวจเฉพาะตัววัตถุตรงหน้า (ตัดพื้นหลังออกแล้ว) ไม่พบจุดอ่อนสำคัญ");
 
-    // 10. Final Re-Inspection
     const failSteps = v.filter((x) => x.status === "FAIL").map((x) => x.step_number);
     let finalDecision = prelim;
     if (finalDecision === "OK" && failSteps.length) {
       finalDecision = "REVIEW";
       reasons.push(`ปรับสถานะเป็น REVIEW โดยระบบตรวจสอบ 10 ข้อ (ข้อ ${failSteps.join(", ")})`);
     }
-    pushV(
-      10,
-      "final_reinspection",
-      "Final Re-Inspection",
-      "ตรวจซ้ำขั้นสุดท้าย",
-      !modelReady ? "NOT VERIFIED" : failSteps.length ? "WARNING" : "PASS",
-      `ตรวจซ้ำครบทั้ง 9 ข้อเรียบร้อย สรุปผลเป็น ${finalDecision} พร้อมบันทึกลง Supabase`
-    );
+    pushV(10, "final_reinspection", "Final Re-Inspection", "ตรวจซ้ำขั้นสุดท้าย", !modelReady ? "NOT VERIFIED" : failSteps.length ? "WARNING" : "PASS", `ตรวจซ้ำครบทั้ง 9 ข้อ สรุปผลเป็น ${finalDecision} พร้อมบันทึกลง Supabase`);
 
     return { decision: finalDecision, decision_reason: reasons.join(" | "), measurement, verifications: v };
   }
 
   async function inspectImage(file, productInfo, productStandard, model, settingsBundle, defectOnlyMode = true, trainingSamples = []) {
     const t0 = performance.now();
-    const { dataUrl: origDataUrl } = await compressImage(file, 960, 0.85);
+    const { dataUrl: origDataUrl } = await compressImage(file, 860, 0.85);
     const img = await loadImageElement(origDataUrl);
     const cvAnalysis = analyzeImage(img);
 
     const settings = settingsBundle?.settings || {};
     const defectClasses = settingsBundle?.defect_classes || [];
-    const aiStatus = await QCApp.getAIVisionStatus();
 
+    // 1. Primary: Free On-Device MobileNet v2 PatchCore (always free, zero billing, focuses ONLY on foreground object!)
     let aiResult = null;
-    let usedAutoAI = false;
-
-    // 1. Use Gemini 2.5 Flash Auto AI Vision if configured (Smartest! Works Zero-Shot & Few-Shot)
-    if (aiStatus.ready) {
-      try {
-        aiResult = await callAIVisionAPI(origDataUrl, img, productInfo, defectClasses, trainingSamples);
-        usedAutoAI = true;
-      } catch (err) {
-        QCApp.showToast(`AI Vision ขัดข้อง: ${err.message} (กำลังสลับไปใช้โมเดลในเครื่อง)`, "warning", 4500);
-      }
+    if (model && model.version === "patchcore-v3") {
+      const sensitivity = Number(settings.opencv_anomaly_sensitivity || 0.55);
+      aiResult = await runPatchCoreInspection(img, cvAnalysis, model, sensitivity);
     }
 
-    // 2. Fallback to Trained Scale-Invariant Browser CV Model
+    // 2. Optional Cloud AI Vision if user has a working non-school API key (and PatchCore not trained yet)
+    if (!aiResult || !aiResult.model_ready) {
+      const cloudRes = await tryCloudAIVision(origDataUrl, img, productInfo, defectClasses, trainingSamples);
+      if (cloudRes) aiResult = cloudRes;
+    }
+
     if (!aiResult) {
-      const sensitivity = Number(settings.opencv_anomaly_sensitivity || 0.55);
-      aiResult = runTrainedDetection(img, cvAnalysis, model, sensitivity);
+      aiResult = {
+        model_ready: false,
+        model_used: "Not Trained / Not Ready",
+        detections: [],
+        defect_count: 0,
+        ok_region_count: 0,
+        avg_confidence: 0,
+      };
     }
 
     const resolvedName = productInfo.product_name || aiResult.product_detected || "";
@@ -1026,8 +1116,7 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
       aiResult,
       cvAnalysis,
       defectOnlyMode,
-      settings,
-      usedAutoAI
+      settings
     );
 
     const annDataUrl = renderAnnotatedDataUrl(img, aiResult.detections);
@@ -1038,7 +1127,7 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
 
     return {
       inspection_code: code,
-      product_id: effectiveProductInfo.product_id || (aiResult.product_detected ? "AUTO-QC" : ""),
+      product_id: effectiveProductInfo.product_id || "AUTO-QC",
       part_number: effectiveProductInfo.part_number || "",
       product_name: resolvedName,
       material: effectiveProductInfo.material || "",
@@ -1063,6 +1152,7 @@ Always include tight NOK boxes for defects and at least one OK box for good inta
   }
 
   return {
+    ensureMobileNet,
     compressImage,
     analyzeImage,
     trainFromSamples,

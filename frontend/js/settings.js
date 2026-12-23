@@ -184,6 +184,69 @@
     document.getElementById("btn-refresh-samples").addEventListener("click", loadTrainingSamples);
     document.getElementById("upload-pt-input").addEventListener("change", uploadWeightsFile);
 
+    // Zero-Draw Quick Batch Upload Buttons (OK & NG)
+    const bindQuickUpload = (inputId, sampleType) => {
+      const el = document.getElementById(inputId);
+      if (!el) return;
+      el.addEventListener("change", async (e) => {
+        const files = Array.from(e.target.files || []);
+        e.target.value = "";
+        if (!files.length) return;
+        QCApp.showToast(`กำลังบันทึกภาพ ${sampleType} จำนวน ${files.length} รูป...`, "info");
+        let added = 0;
+        for (const f of files) {
+          try {
+            if (usePythonBackend) {
+              const fd = new FormData();
+              fd.append("file", f);
+              fd.append("product_id", "GENERAL");
+              fd.append("sample_type", sampleType);
+              fd.append("annotations_json", "[]");
+              await QCApp.apiFetch("/api/training/samples", { method: "POST", body: fd });
+            } else {
+              const compressed = await QCBrowserVision.compressImage(f, 640, 0.78);
+              await QCApp.cloudAddTrainingSample({
+                product_id: "GENERAL",
+                sample_type: sampleType,
+                image_name: f.name || `${sampleType}_${Date.now()}.jpg`,
+                image_data_url: compressed.dataUrl,
+                image_width: compressed.width,
+                image_height: compressed.height,
+                annotations: [],
+                notes: sampleType === "OK" ? "Good Reference" : "Defect Sample",
+              });
+            }
+            added++;
+          } catch (err) {
+            console.warn("Quick upload skip:", err);
+          }
+        }
+        QCApp.showToast(`เพิ่มรูป ${sampleType} สำเร็จ ${added} รูป (AI จะแยกวัตถุและเรียนรู้ให้เอง)`, "success");
+        await Promise.all([loadTrainingSamples(), loadTrainingStatus()]);
+      });
+    };
+
+    bindQuickUpload("quick-ok-camera", "OK");
+    bindQuickUpload("quick-ok-files", "OK");
+    bindQuickUpload("quick-ng-camera", "NG");
+    bindQuickUpload("quick-ng-files", "NG");
+
+    const btnClearAll = document.getElementById("btn-clear-all-samples");
+    if (btnClearAll) {
+      btnClearAll.addEventListener("click", async () => {
+        if (!confirm("ต้องการล้างภาพตัวอย่างสำหรับเทรนทั้งหมดใช่หรือไม่?")) return;
+        const items = usePythonBackend
+          ? (await QCApp.apiFetch("/api/training/samples")).items || []
+          : await QCApp.cloudListTrainingSamples();
+        for (const s of items) {
+          if (usePythonBackend) await QCApp.apiFetch(`/api/training/samples/${s.id}`, { method: "DELETE" });
+          else await QCApp.cloudDeleteTrainingSample(s.id);
+        }
+        QCApp.showToast("ล้างชุดภาพตัวอย่างทั้งหมดแล้ว", "success");
+        await Promise.all([loadTrainingSamples(), loadTrainingStatus()]);
+      });
+    }
+
     drawEmptyCanvas();
   }
 
@@ -326,17 +389,24 @@
         items = await QCApp.cloudListTrainingSamples();
       }
 
-      const minImgs = Number(document.getElementById("set-min-train")?.value || 10);
+      const minImgs = Math.min(10, Number(document.getElementById("set-min-train")?.value || 10));
       const count = items.length;
+      const okCount = items.filter((x) => String(x.sample_type || "").toUpperCase() === "OK").length;
+      const ngCount = count - okCount;
       const pct = Math.min(100, Math.round((count / Math.max(1, minImgs)) * 100));
+
+      const okBadge = document.getElementById("ok-sample-count");
+      const ngBadge = document.getElementById("ng-sample-count");
+      if (okBadge) okBadge.textContent = `${okCount} รูป`;
+      if (ngBadge) ngBadge.textContent = `${ngCount} รูป`;
 
       document.getElementById("train-sample-progress").style.width = `${pct}%`;
       const badge = document.getElementById("train-count-badge");
-      badge.textContent = `${count} / ${minImgs} ภาพ`;
-      badge.className = `badge ${count >= minImgs ? "badge-ok" : "badge-review"}`;
+      badge.textContent = `${count} ภาพ (OK ${okCount} · NG ${ngCount})`;
+      badge.className = `badge ${okCount >= 3 ? "badge-ok" : "badge-review"}`;
 
       if (!items.length) {
-        wrap.innerHTML = `<div class="form-hint">ยังไม่มีภาพตัวอย่างในชุดเทรน — ถ่ายภาพชิ้นงานปกติ (OK) และภาพมีจุดเสีย (NG) ด้านบนให้ครบ 10 ภาพ</div>`;
+        wrap.innerHTML = `<div class="form-hint">ยังไม่มีภาพตัวอย่าง — กดปุ่ม "ถ่ายรูป OK" หรือ "เลือกหลายรูป OK" ด้านบนได้เลย ไม่ต้องลากกรอบเอง</div>`;
         return;
       }
 
@@ -402,11 +472,11 @@
       return;
     }
 
-    // Standalone Vercel + Supabase Cloud Training (runs directly on phone!)
+    // Standalone Vercel + Supabase Cloud Auto-Training (MobileNet v2 PatchCore — FREE, ZERO box drawing!)
     const samples = await QCApp.cloudListTrainingSamples();
-    const minImgs = Number(document.getElementById("set-min-train")?.value || 10);
-    if (samples.length < minImgs) {
-      QCApp.showToast(`ต้องมีภาพตัวอย่างอย่างน้อย ${minImgs} ภาพก่อนเริ่มเทรน (ปัจจุบันมี ${samples.length} ภาพ)`, "warning", 4500);
+    const okSamples = samples.filter((s) => String(s.sample_type || "").toUpperCase() === "OK");
+    if (okSamples.length < 2) {
+      QCApp.showToast(`กรุณาเพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 2 รูป (แนะนำ 5–10 รูป) เพื่อให้ AI เรียนรู้สินค้าที่สมบูรณ์`, "warning", 5000);
       return;
     }
 
@@ -416,15 +486,15 @@
       updateTrainingUI({
         status: "running",
         progress: 10,
-        stage: "Extracting Scale-Invariant Features",
-        message: `กำลังเทรนโมเดลจากภาพจริง ${samples.length} ภาพบนมือถือ...`,
+        stage: "Loading MobileNet v2 AI (Free On-Device)",
+        message: `AI กำลังแยกวัตถุและเรียนรู้จากภาพจริง ${samples.length} ภาพอัตโนมัติ...`,
       });
 
       const model = await QCBrowserVision.trainFromSamples(samples, (pct, msg) => {
         updateTrainingUI({
           status: "running",
           progress: pct,
-          stage: "Training Cloud Vision Model",
+          stage: "AI Auto-Training (PatchCore)",
           message: msg,
         });
       });
@@ -433,12 +503,12 @@
       updateTrainingUI({
         status: "completed",
         progress: 100,
-        stage: "Supabase Vision Model Ready",
-        message: `เทรนโมเดลสำเร็จจาก ${model.sample_count} ภาพ (${model.ok_templates.length} OK Template, ${model.defect_prototypes.length} จุดเสีย)${
+        stage: "AI MobileNet v2 PatchCore Ready",
+        message: `AI เรียนรู้สำเร็จจาก ${model.sample_count} ภาพ (OK ${model.ok_count} รูป / NG ${model.ng_count} รูป) · จับเฉพาะตัววัตถุตรงหน้าอัตโนมัติ${
           synced ? " · บันทึกขึ้น Supabase แล้ว" : ""
         }`,
       });
-      QCApp.showToast("เทรนโมเดลสำเร็จ! พร้อมใช้งานตรวจชิ้นงานในหน้า Inspect แล้ว", "success", 4500);
+      QCApp.showToast("AI เรียนรู้สำเร็จ! ไปที่หน้า Inspect เพื่อถ่ายตรวจสินค้าได้เลย", "success", 4500);
       QCLayout.refreshStatusPills();
     } catch (err) {
       updateTrainingUI({ status: "failed", progress: 0, stage: "Failed", message: err.message });
@@ -461,14 +531,14 @@
     }
 
     const model = await QCApp.cloudGetBrowserModel();
-    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    const ready = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
     updateTrainingUI({
       status: "idle",
       yolo_ready: false,
       reference_ready: ready,
       message: ready
-        ? `โมเดลพร้อมใช้งานแล้ว (เทรนจาก ${model.sample_count} ภาพ · ${model.ok_templates?.length || 0} OK Templates, ${model.defect_prototypes?.length || 0} จุดตำหนิ) — สามารถไปที่หน้า Inspect เพื่อถ่ายตรวจได้เลย`
-        : "เพิ่มภาพตัวอย่างให้ครบ 10 ภาพด้านล่าง แล้วกด 'เริ่มเทรนโมเดล' (ทำงานได้ทันทีบน Vercel + Supabase โดยไม่ต้องเปิดคอมพิวเตอร์)",
+        ? `AI MobileNet v2 PatchCore พร้อมใช้งานแล้ว (เรียนรู้จาก OK ${model.ok_count} รูป / NG ${model.ng_count} รูป) — ไปที่หน้า Inspect เพื่อถ่ายตรวจสินค้าได้เลย`
+        : "เพิ่มรูปสินค้าปกติ (OK) อย่างน้อย 2–10 รูปด้านบน (ไม่ต้องลากกรอบเอง) แล้วกด 'ให้ AI เรียนรู้เองอัตโนมัติ'",
     });
   }
 

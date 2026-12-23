@@ -96,31 +96,25 @@ window.QCLayout = (() => {
       }
     }
 
-    // Standalone Vercel + Supabase Cloud Mode
-    const [model, aiStatus] = await Promise.all([
-      QCApp.cloudGetBrowserModel(),
-      QCApp.getAIVisionStatus(),
-    ]);
-    const localTrained = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
-    const ready = Boolean(aiStatus.ready || localTrained);
+    // Standalone Vercel + Supabase Cloud Mode (Free MobileNet v2 PatchCore)
+    const model = await QCApp.cloudGetBrowserModel();
+    const localTrained = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
 
     if (bDot) bDot.className = "status-dot online";
-    if (bText) bText.textContent = aiStatus.ready ? "AI Vision + Supabase" : "Supabase Cloud Mode";
-    if (mDot) mDot.className = ready ? "status-dot online" : "status-dot warn";
+    if (bText) bText.textContent = "MobileNet AI + Supabase";
+    if (mDot) mDot.className = localTrained ? "status-dot online" : "status-dot warn";
     if (mText) {
-      mText.textContent = aiStatus.ready
-        ? `Auto AI Vision${localTrained ? ` + ${model.sample_count} Refs` : ""}`
-        : localTrained
-        ? `Cloud Model (${model.sample_count} imgs)`
-        : "Setup AI Key / Train 10";
+      mText.textContent = localTrained
+        ? `PatchCore AI (OK ${model.ok_count} / NG ${model.ng_count})`
+        : "รอเทรน AI (ฟรี · ไม่ต้องลากกรอบ)";
     }
     if (headerPill) {
-      headerPill.className = `badge ${ready ? "badge-ok" : "badge-review"}`;
-      headerPill.innerHTML = `<span class="status-dot ${ready ? "online" : "warn"}"></span>${
-        aiStatus.ready ? "AI Vision Ready" : localTrained ? "Model Ready" : "Setup AI / Train"
+      headerPill.className = `badge ${localTrained ? "badge-ok" : "badge-review"}`;
+      headerPill.innerHTML = `<span class="status-dot ${localTrained ? "online" : "warn"}"></span>${
+        localTrained ? "AI Model Ready" : "Train AI (Free)"
       }`;
     }
-    return { mode: "supabase", model_ready: ready, ai_ready: aiStatus.ready, model };
+    return { mode: "supabase", model_ready: localTrained, model };
   }
 
   return { mount, refreshStatusPills };
