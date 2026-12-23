@@ -27,6 +27,7 @@ window.QCApp = (() => {
     opencv_canny_high: "160",
     opencv_min_area: "120",
     opencv_anomaly_sensitivity: "0.55",
+    patchcore_threshold: "0.45",
     camera_facing_mode: "environment",
     camera_resolution: "1280x720",
     default_defect_only_mode: "true",
@@ -400,49 +401,178 @@ window.QCApp = (() => {
     }
   }
 
-  async function cloudSaveInspection(record) {
-    let saved = { id: record.inspection_code, ...record, synced_supabase: false };
-    try {
-      const rows = await supabaseRequest("inspection_records", "?on_conflict=inspection_code", {
-        method: "POST",
-        headers: { Prefer: "resolution=merge-duplicates,return=representation" },
-        body: JSON.stringify({
-          inspection_code: record.inspection_code,
-          product_id: record.product_id || "",
-          part_number: record.part_number || "",
-          product_name: record.product_name || "",
-          material: record.material || "",
-          work_order: record.work_order || "",
-          original_image_url: record.original_image_url || "",
-          annotated_image_url: record.annotated_image_url || "",
-          decision: record.decision || "REVIEW",
-          decision_reason: record.decision_reason || "",
-          model_used: record.model_used || "",
-          model_ready: Boolean(record.model_ready),
-          defect_count: Number(record.defect_count || 0),
-          ok_region_count: Number(record.ok_region_count || 0),
-          avg_confidence: Number(record.avg_confidence || 0),
-          opencv_summary: record.opencv_analysis || {},
-          detections: record.detections || [],
-          measurement: record.measurement || {},
-          verifications: record.verifications || [],
-          processing_time_ms: Number(record.processing_time_ms || 0),
-          defect_only_mode: Boolean(record.defect_only_mode),
-          created_at: record.created_at,
-        }),
-      });
-      if (Array.isArray(rows) && rows[0]) {
-        saved = { ...record, id: rows[0].id || record.inspection_code, synced_supabase: true };
-      } else {
-        saved.synced_supabase = true;
-      }
-    } catch {
-      // keep locally cached so Result / History still open immediately
+  function buildSupabaseInspectionPayload(record) {
+    const createdAt = record.created_at || new Date().toISOString();
+    const cvObj = { ...(record.opencv_analysis || record.opencv_summary || {}) };
+    if (record.score != null) cvObj.contract_score = Number(record.score);
+    if (record.threshold != null) cvObj.contract_threshold = Number(record.threshold);
+    if (record.heatmap_url || record.heatmap_image_url) {
+      cvObj.heatmap_image_url = record.heatmap_url || record.heatmap_image_url;
     }
+    if (record.foreground_debug_url) {
+      cvObj.foreground_debug_url = record.foreground_debug_url;
+    }
+    const avgConf =
+      record.avg_confidence != null && Number(record.avg_confidence) > 0
+        ? Number(record.avg_confidence)
+        : record.score != null
+        ? Number(record.score)
+        : 0;
+
+    return {
+      inspection_code: record.inspection_code || `QC-${Date.now()}`,
+      product_id: record.product_id || "",
+      part_number: record.part_number || "",
+      product_name: record.product_name || "",
+      material: record.material || "",
+      work_order: record.work_order || "",
+      original_image_path: record.original_image_path || "browser-capture",
+      annotated_image_path: record.annotated_image_path || "browser-annotated",
+      original_image_url: record.original_image_url || "",
+      annotated_image_url: record.annotated_image_url || "",
+      decision: record.decision || "REVIEW",
+      decision_reason: record.decision_reason || "",
+      model_used: record.model_used || "",
+      model_ready: Boolean(record.model_ready),
+      defect_count: Number(record.defect_count || 0),
+      ok_region_count: Number(record.ok_region_count || 0),
+      avg_confidence: avgConf,
+      opencv_summary: cvObj,
+      detections: record.detections || record.boxes || [],
+      measurement: record.measurement || {},
+      verifications: record.verifications || [],
+      processing_time_ms: Number(record.processing_time_ms || 0),
+      defect_only_mode: Boolean(record.defect_only_mode ?? true),
+      created_at: createdAt,
+    };
+  }
+
+  async function supabaseUpsertInspection(record) {
+    const payload = buildSupabaseInspectionPayload(record);
+    let useConflict = true;
+    let lastError = "";
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        const query = useConflict ? "?on_conflict=inspection_code" : "";
+        const prefer = useConflict
+          ? "resolution=merge-duplicates,return=representation"
+          : "return=representation";
+        const rows = await supabaseRequest("inspection_records", query, {
+          method: "POST",
+          headers: { Prefer: prefer },
+          body: JSON.stringify(payload),
+        });
+        return { ok: true, row: Array.isArray(rows) && rows[0] ? rows[0] : null };
+      } catch (err) {
+        const msg = String(err?.message || "");
+        lastError = msg;
+
+        // 1) Missing column in this Supabase schema -> strip and retry
+        const missPgrst = msg.match(/Could not find the '([^']+)' column/i);
+        const missPg = msg.match(/column\s+(?:[a-z0-9_]+\.)?"?([a-z0-9_]+)"?\s+does not exist/i);
+        const missingCol = (missPgrst && missPgrst[1]) || (missPg && missPg[1]);
+        if (missingCol && Object.prototype.hasOwnProperty.call(payload, missingCol)) {
+          delete payload[missingCol];
+          continue;
+        }
+
+        // 2) Legacy NOT NULL column in pre-existing Supabase table -> fill safe default and retry
+        const nullMatch = msg.match(/null value in column \\?"([^"\\]+)\\?"/i);
+        if (nullMatch && nullMatch[1]) {
+          const col = nullMatch[1];
+          payload[col] = col.endsWith("_at") ? new Date().toISOString() : "";
+          continue;
+        }
+
+        // 3) CHECK constraint on decision (e.g. legacy table only allows OK/NG/REVIEW) -> map NOT_VERIFIED -> REVIEW
+        if (/check constraint|23514/i.test(msg) && payload.decision === "NOT_VERIFIED") {
+          payload.opencv_summary = { ...(payload.opencv_summary || {}), raw_decision: "NOT_VERIFIED" };
+          payload.decision = "REVIEW";
+          continue;
+        }
+
+        // 4) No unique constraint on inspection_code -> fall back to plain POST
+        if (useConflict && /no unique|ON CONFLICT/i.test(msg)) {
+          useConflict = false;
+          continue;
+        }
+
+        break;
+      }
+    }
+    return { ok: false, error: lastError };
+  }
+
+  function upsertLocalInspection(saved) {
     const localHist = readLocal("qc_cloud_inspections", []);
-    localHist.unshift(saved);
-    writeLocal("qc_cloud_inspections", localHist.slice(0, 30));
+    const key = saved.inspection_code || String(saved.id);
+    const idx = localHist.findIndex((x) => (x.inspection_code || String(x.id)) === key);
+    if (idx >= 0) {
+      localHist[idx] = { ...localHist[idx], ...saved };
+    } else {
+      localHist.unshift(saved);
+    }
+    writeLocal("qc_cloud_inspections", localHist.slice(0, 40));
+  }
+
+  async function cloudSaveInspection(record) {
+    const normalized = {
+      ...record,
+      inspection_code: record.inspection_code || `QC-${Date.now()}`,
+      created_at: record.created_at || new Date().toISOString(),
+    };
+    let saved = { id: normalized.inspection_code, ...normalized, synced_supabase: false };
+    const res = await supabaseUpsertInspection(normalized);
+    if (res.ok) {
+      saved = {
+        ...normalized,
+        id: (res.row && res.row.id) || normalized.id || normalized.inspection_code,
+        synced_supabase: true,
+      };
+    } else {
+      saved.sync_error = res.error;
+    }
+    upsertLocalInspection(saved);
     return saved;
+  }
+
+  async function cloudUpdateInspectionDecision(record, newDecision, updates = {}) {
+    const cleanDecision = String(newDecision || "REVIEW").toUpperCase();
+    const now = new Date().toISOString();
+    const prevCv = { ...(record.opencv_analysis || record.opencv_summary || {}) };
+    prevCv.operator_override = {
+      previous_decision: record.decision || "REVIEW",
+      confirmed_decision: cleanDecision,
+      updated_at: now,
+    };
+
+    const updated = {
+      ...record,
+      ...updates,
+      decision: cleanDecision,
+      decision_reason:
+        updates.decision_reason ||
+        (cleanDecision === "OK"
+          ? `ผู้ตรวจสอบหน้างานยืนยันผ่านมาตรฐาน (OK)${record.score != null ? ` · PatchCore score ${Number(record.score).toFixed(3)}` : ""}`
+          : `ผู้ตรวจสอบหน้างานยืนยันพบตำหนิ / ไม่ผ่านมาตรฐาน (NG)${record.score != null ? ` · PatchCore score ${Number(record.score).toFixed(3)}` : ""}`),
+      defect_count:
+        updates.defect_count != null
+          ? Number(updates.defect_count)
+          : cleanDecision === "OK"
+          ? 0
+          : Math.max(1, Number(record.defect_count || 0)),
+      ok_region_count:
+        updates.ok_region_count != null
+          ? Number(updates.ok_region_count)
+          : cleanDecision === "OK"
+          ? Math.max(1, Number(record.ok_region_count || 0))
+          : 0,
+      opencv_analysis: prevCv,
+      opencv_summary: prevCv,
+    };
+
+    return cloudSaveInspection(updated);
   }
 
   async function cloudListInspections() {
@@ -457,7 +587,15 @@ window.QCApp = (() => {
     const map = new Map();
     for (const r of [...sbRows, ...localRows]) {
       const key = r.inspection_code || String(r.id);
-      if (!map.has(key)) map.set(key, { ...r, opencv_analysis: r.opencv_analysis || r.opencv_summary || {} });
+      if (!map.has(key)) {
+        const cv = r.opencv_analysis || r.opencv_summary || {};
+        map.set(key, {
+          ...r,
+          opencv_analysis: cv,
+          score: r.score ?? cv.contract_score ?? null,
+          threshold: r.threshold ?? cv.contract_threshold ?? null,
+        });
+      }
     }
     return Array.from(map.values()).sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
   }
@@ -546,6 +684,7 @@ window.QCApp = (() => {
     cloudSaveProduct,
     cloudDeleteProduct,
     cloudSaveInspection,
+    cloudUpdateInspectionDecision,
     cloudListInspections,
     cloudGetInspectionById,
     showToast,

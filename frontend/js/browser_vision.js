@@ -97,8 +97,8 @@ window.QCBrowserVision = (() => {
     });
   }
 
-  // Strip solid dark letterbox / pillarbox black bars before compression or inference
-  function stripLetterboxToCanvas(img, maxDim = 820) {
+  // Strip dark letterbox bars AND trim outer 6% screen/UI/text margins before PatchCore
+  function stripLetterboxToCanvas(img, maxDim = 820, trimOuterMargin = true) {
     const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
     const w = Math.max(1, Math.round(img.width * scale));
     const h = Math.max(1, Math.round(img.height * scale));
@@ -117,7 +117,7 @@ window.QCBrowserVision = (() => {
         const p = (y * w + x) * 4;
         sum += 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
       }
-      return sum / (w / 2) <= 16;
+      return sum / (w / 2) <= 20;
     };
     const isDarkCol = (x) => {
       let sum = 0;
@@ -125,7 +125,7 @@ window.QCBrowserVision = (() => {
         const p = (y * w + x) * 4;
         sum += 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
       }
-      return sum / (h / 2) <= 16;
+      return sum / (h / 2) <= 20;
     };
 
     let top = 0, bottom = h, left = 0, right = w;
@@ -134,9 +134,26 @@ window.QCBrowserVision = (() => {
     while (left < w - 1 && isDarkCol(left)) left++;
     while (right > left + 1 && isDarkCol(right - 1)) right--;
 
+    let stripped = top > 0 || bottom < h || left > 0 || right < w;
+
+    // Auto-crop outer 6% border margin to eliminate phone UI bars, timestamps, or edge text
+    if (trimOuterMargin) {
+      const cw = right - left;
+      const ch = bottom - top;
+      const padX = Math.round(cw * 0.06);
+      const padY = Math.round(ch * 0.06);
+      if (cw - padX * 2 >= 80 && ch - padY * 2 >= 80) {
+        left += padX;
+        right -= padX;
+        top += padY;
+        bottom -= padY;
+        stripped = true;
+      }
+    }
+
     const nw = right - left;
     const nh = bottom - top;
-    if ((top > 0 || bottom < h || left > 0 || right < w) && nw >= w * 0.45 && nh >= h * 0.45) {
+    if (stripped && nw >= w * 0.4 && nh >= h * 0.4) {
       const trimmed = document.createElement("canvas");
       trimmed.width = nw;
       trimmed.height = nh;
@@ -406,21 +423,113 @@ window.QCBrowserVision = (() => {
     const ctx = c.getContext("2d");
     ctx.drawImage(img, 0, 0);
 
+    // Subtle soft radial hotspot overlay (max opacity 0.26 — never opaque red blocks covering the whole image!)
     for (const t of tileAnomalies) {
       const [x1, y1, x2, y2] = t.bbox;
       const ratio = t.anomaly_dist / Math.max(0.05, tileThreshold);
-      if (ratio >= 0.72) {
-        const intensity = Math.min(0.62, Math.max(0.14, (ratio - 0.72) * 0.75));
-        ctx.fillStyle = ratio >= 1.0 ? `rgba(220, 38, 38, ${intensity})` : `rgba(245, 158, 11, ${intensity * 0.7})`;
-        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+      if (ratio >= 0.92) {
+        const cx = (x1 + x2) / 2;
+        const cy = (y1 + y2) / 2;
+        const rad = Math.max(x2 - x1, y2 - y1) * 0.65;
+        const alpha = Math.min(0.28, Math.max(0.10, (ratio - 0.90) * 0.35));
+        const grad = ctx.createRadialGradient(cx, cy, rad * 0.1, cx, cy, rad);
+        if (ratio >= 1.0) {
+          grad.addColorStop(0, `rgba(220, 38, 38, ${alpha})`);
+          grad.addColorStop(1, "rgba(220, 38, 38, 0)");
+        } else {
+          grad.addColorStop(0, `rgba(245, 158, 11, ${alpha * 0.7})`);
+          grad.addColorStop(1, "rgba(245, 158, 11, 0)");
+        }
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
 
     const [fx1, fy1, fx2, fy2] = fgBbox;
-    ctx.strokeStyle = "#2563eb";
-    ctx.lineWidth = Math.max(2, c.width / 260);
+    ctx.strokeStyle = "rgba(37, 99, 235, 0.75)";
+    ctx.lineWidth = Math.max(2, c.width / 280);
     ctx.strokeRect(fx1, fy1, fx2 - fx1, fy2 - fy1);
     return c.toDataURL("image/jpeg", 0.86);
+  }
+
+  // Clean OK / NOK framing around the inspected foreground object (default view — crystal clear!)
+  function renderVerdictBoxDataUrl(img, fgBbox, decision, anomalyZones = [], score = null, threshold = null) {
+    const c = document.createElement("canvas");
+    c.width = img.width;
+    c.height = img.height;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+
+    const lineW = Math.max(3, Math.round(c.width / 210));
+    const fontSize = Math.max(14, Math.round(c.width / 38));
+    ctx.font = `700 ${fontSize}px Inter, sans-serif`;
+
+    const drawFrame = (box, color, text) => {
+      const [x1, y1, x2, y2] = box;
+      const w = Math.max(10, x2 - x1);
+      const h = Math.max(10, y2 - y1);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineW;
+      ctx.strokeRect(x1, y1, w, h);
+
+      const tw = ctx.measureText(text).width + 16;
+      const th = fontSize + 12;
+      const ty = y1 - th >= 0 ? y1 - th : y1;
+      const tx = Math.max(0, Math.min(x1, c.width - tw));
+      ctx.fillStyle = color;
+      ctx.fillRect(tx, ty, tw, th);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(text, tx + 8, ty + fontSize + 2);
+    };
+
+    if (decision === "OK") {
+      const label = score != null ? `OK · Score ${Number(score).toFixed(2)}` : "OK";
+      drawFrame(fgBbox, "#16a34a", label);
+    } else if (decision === "NG") {
+      if (anomalyZones && anomalyZones.length > 0) {
+        // Outline merged anomalous zone(s) cleanly without opaque fill
+        for (const z of anomalyZones.slice(0, 3)) {
+          drawFrame(z.bbox, "#dc2626", `NOK · ${Number(z.score).toFixed(2)}`);
+        }
+      } else {
+        const label = score != null ? `NOK · Score ${Number(score).toFixed(2)}` : "NOK";
+        drawFrame(fgBbox, "#dc2626", label);
+      }
+    } else if (decision === "REVIEW") {
+      drawFrame(fgBbox, "#d97706", "REVIEW");
+    }
+
+    return c.toDataURL("image/jpeg", 0.86);
+  }
+
+  function mergeZoneBoxes(zones) {
+    if (zones.length <= 1) return zones;
+    const used = new Array(zones.length).fill(false);
+    const out = [];
+    const touches = (a, b) => !(a[2] < b[0] - 8 || b[2] < a[0] - 8 || a[3] < b[1] - 8 || b[3] < a[1] - 8);
+    for (let i = 0; i < zones.length; i++) {
+      if (used[i]) continue;
+      used[i] = true;
+      let box = [...zones[i].bbox];
+      let sc = zones[i].score;
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (let j = 0; j < zones.length; j++) {
+          if (used[j]) continue;
+          if (touches(box, zones[j].bbox)) {
+            used[j] = true;
+            box = [Math.min(box[0], zones[j].bbox[0]), Math.min(box[1], zones[j].bbox[1]), Math.max(box[2], zones[j].bbox[2]), Math.max(box[3], zones[j].bbox[3])];
+            if (zones[j].score > sc) sc = zones[j].score;
+            changed = true;
+          }
+        }
+      }
+      out.push({ bbox: box, score: sc });
+    }
+    return out;
   }
 
   function cropToCanvas(img, bbox, outSize = MOBILENET_SIZE) {
@@ -583,10 +692,11 @@ window.QCBrowserVision = (() => {
       }
     }
 
-    const maxGlobalDist = looGlobalDists.length ? Math.max(...looGlobalDists) : 0.22;
-    const p92TileDist = looTileDists.length ? looTileDists.slice().sort((a, b) => a - b)[Math.floor(looTileDists.length * 0.92)] : 0.28;
-    const anomalyThreshold = Number(Math.min(0.55, Math.max(0.18, p92TileDist + 0.08)).toFixed(4));
-    const globalThreshold = Number(Math.min(0.50, Math.max(0.16, maxGlobalDist + 0.10)).toFixed(4));
+    const maxGlobalDist = looGlobalDists.length ? Math.max(...looGlobalDists) : 0.28;
+    const p92TileDist = looTileDists.length ? looTileDists.slice().sort((a, b) => a - b)[Math.floor(looTileDists.length * 0.94)] : 0.34;
+    // Higher, practical default thresholds so handheld good photos don't trigger false NG
+    const anomalyThreshold = Number(Math.min(0.72, Math.max(0.36, p92TileDist + 0.14)).toFixed(4));
+    const globalThreshold = Number(Math.min(0.68, Math.max(0.34, maxGlobalDist + 0.15)).toFixed(4));
 
     if (onProgress) onProgress(95, "บันทึก PatchCore Memory Bank ลง Supabase...");
     return {
@@ -609,7 +719,7 @@ window.QCBrowserVision = (() => {
   // ------------------------------------------------------------------
   // Anomaly Screening Inference (Returns score, threshold, heatmap — NO fake boxes!)
   // ------------------------------------------------------------------
-  async function runPatchCoreScreening(img, fgBbox, model, sensitivity = 0.55) {
+  async function runPatchCoreScreening(img, fgBbox, model, sensitivity = 0.55, customThreshold = null) {
     if (!model || model.version !== "patchcore-v3" || !model.ok_tile_banks?.length) {
       return {
         model_ready: false,
@@ -619,6 +729,7 @@ window.QCBrowserVision = (() => {
         score: null,
         threshold: null,
         is_anomalous: null,
+        anomaly_zones: [],
         heatmap_url: "",
       };
     }
@@ -635,6 +746,7 @@ window.QCBrowserVision = (() => {
           score: null,
           threshold: null,
           is_anomalous: null,
+          anomaly_zones: [],
           heatmap_url: "",
         };
       }
@@ -646,13 +758,15 @@ window.QCBrowserVision = (() => {
       const globalDist = Math.max(0, 1 - bestGlobalSim);
 
       const cal = model.calibration || {};
-      const baseTileThresh = Number(cal.anomaly_threshold || (cal.tile_defect_threshold ? 1 - cal.tile_defect_threshold : 0.30));
-      const baseGlobalThresh = Number(cal.global_threshold || (cal.global_ok_floor ? 1 - cal.global_ok_floor : 0.32));
-      const sensShift = (0.55 - sensitivity) * 0.14;
-      const tileThresh = Number(Math.max(0.14, Math.min(0.55, baseTileThresh + sensShift)).toFixed(4));
-      const globalThresh = Number(Math.max(0.14, Math.min(0.52, baseGlobalThresh + sensShift)).toFixed(4));
+      const customVal = customThreshold != null && Number(customThreshold) > 0 ? Number(customThreshold) : null;
+      const baseTileThresh = customVal ?? Number(cal.anomaly_threshold || 0.44);
+      const baseGlobalThresh = customVal ?? Number(cal.global_threshold || 0.42);
+      const sensShift = customVal ? 0 : (0.55 - sensitivity) * 0.14;
+      const tileThresh = Number(Math.max(0.22, Math.min(0.85, baseTileThresh + sensShift)).toFixed(4));
+      const globalThresh = Number(Math.max(0.22, Math.min(0.85, baseGlobalThresh + sensShift)).toFixed(4));
 
       const tileAnomalies = [];
+      const rawHotZones = [];
       let maxTileDist = 0;
       for (let i = 0; i < sig.tileVecs.length; i++) {
         const t = sig.tileVecs[i];
@@ -668,13 +782,16 @@ window.QCBrowserVision = (() => {
         const dist = Math.max(0, 1 - bestOkSim);
         if (dist > maxTileDist) maxTileDist = dist;
         tileAnomalies.push({ bbox: sig.tiles[i].bbox, anomaly_dist: Number(dist.toFixed(4)) });
+        if (dist >= tileThresh) {
+          rawHotZones.push({ bbox: sig.tiles[i].bbox, score: Number(dist.toFixed(4)) });
+        }
       }
 
-      // Unified anomaly score (0..1, higher = more anomalous)
       const anomalyScore = Number(Math.max(maxTileDist, globalDist).toFixed(4));
       const activeThreshold = Number(Math.min(tileThresh, globalThresh).toFixed(4));
       const isAnomalous = Boolean(maxTileDist >= tileThresh || globalDist >= globalThresh);
       const heatmapUrl = renderSpatialHeatmapDataUrl(img, fgBbox, tileAnomalies, tileThresh);
+      const mergedZones = mergeZoneBoxes(rawHotZones);
 
       return {
         model_ready: true,
@@ -684,6 +801,7 @@ window.QCBrowserVision = (() => {
         score: anomalyScore,
         threshold: activeThreshold,
         is_anomalous: isAnomalous,
+        anomaly_zones: mergedZones,
         heatmap_url: heatmapUrl,
       };
     } catch (err) {
@@ -695,6 +813,7 @@ window.QCBrowserVision = (() => {
         score: null,
         threshold: null,
         is_anomalous: null,
+        anomaly_zones: [],
         heatmap_url: "",
       };
     }
@@ -819,13 +938,15 @@ window.QCBrowserVision = (() => {
     const fgBbox = useForegroundIsolation ? cvAnalysis.primary_object.bbox : [0, 0, img.width - 1, img.height - 1];
     const fgFound = useForegroundIsolation ? cvAnalysis.primary_object.found : true;
     cvAnalysis.foreground_isolation = { used: useForegroundIsolation, found: fgFound, bbox: fgBbox };
+    cvAnalysis.fg_bbox = fgBbox;
     const fgDebugUrl = renderForegroundDebugDataUrl(img, fgBbox, fgFound, useForegroundIsolation);
 
     const settings = settingsBundle?.settings || {};
     const sensitivity = Number(settings.opencv_anomaly_sensitivity || 0.55);
+    const customPatchCoreThresh = settings.patchcore_threshold ? Number(settings.patchcore_threshold) : null;
 
-    // Run PatchCore Anomaly Screening ONLY (never auto-invent boxes!)
-    const screenRes = await runPatchCoreScreening(img, fgBbox, model, sensitivity);
+    // Run PatchCore Anomaly Screening ONLY (never invent YOLO defect labels)
+    const screenRes = await runPatchCoreScreening(img, fgBbox, model, sensitivity, customPatchCoreThresh);
 
     const { decision, decision_reason, measurement, verifications } = evaluateAndVerify(
       productInfo,
@@ -835,6 +956,11 @@ window.QCBrowserVision = (() => {
       defectOnlyMode,
       useForegroundIsolation
     );
+
+    // Clean OK / NOK framing view (default display — crisp outline without opaque red grid!)
+    const annotatedBoxUrl = screenRes.model_ready
+      ? renderVerdictBoxDataUrl(img, fgBbox, decision, screenRes.anomaly_zones || [], screenRes.score, screenRes.threshold)
+      : origDataUrl;
 
     // Optional Advisory Assistant (strictly supplementary — NEVER modifies decision or boxes!)
     const advisory = await fetchOptionalAdvisory(origDataUrl, productInfo, {
@@ -863,7 +989,7 @@ window.QCBrowserVision = (() => {
       material: productInfo.material || "",
       work_order: productInfo.work_order || "",
       original_image_url: origDataUrl,
-      annotated_image_url: origDataUrl, // Clean image — NO fake boxes from PatchCore!
+      annotated_image_url: annotatedBoxUrl,
       heatmap_url: screenRes.heatmap_url || "",
       heatmap_image_url: screenRes.heatmap_url || "",
       foreground_debug_url: fgDebugUrl,
@@ -873,13 +999,13 @@ window.QCBrowserVision = (() => {
       decision_reason,
       score: screenRes.score,
       threshold: screenRes.threshold,
-      boxes: [],       // PatchCore never fabricates YOLO boxes
+      boxes: [],
       detections: [],
       error: screenRes.error,
       advisory: advisory || null,
-      defect_count: 0,
-      ok_region_count: 0,
-      avg_confidence: 0,
+      defect_count: decision === "NG" ? Math.max(1, (screenRes.anomaly_zones || []).length) : 0,
+      ok_region_count: decision === "OK" ? 1 : 0,
+      avg_confidence: screenRes.score != null ? Number(screenRes.score) : 0,
       opencv_analysis: cvAnalysis,
       measurement,
       verifications,
@@ -889,11 +1015,18 @@ window.QCBrowserVision = (() => {
     };
   }
 
+  async function renderManualVerdictImage(origDataUrl, fgBbox, newDecision, score = null) {
+    const img = await loadImageElement(origDataUrl);
+    const box = Array.isArray(fgBbox) && fgBbox.length === 4 ? fgBbox : [Math.round(img.width * 0.1), Math.round(img.height * 0.1), Math.round(img.width * 0.9), Math.round(img.height * 0.9)];
+    return renderVerdictBoxDataUrl(img, box, newDecision, [], score, null);
+  }
+
   return {
     ensureMobileNet,
     compressImage,
     analyzeImage,
     trainFromSamples,
     inspectImage,
+    renderManualVerdictImage,
   };
 })();

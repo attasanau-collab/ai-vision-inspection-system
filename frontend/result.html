@@ -36,6 +36,21 @@
           </div>
         </div>
 
+        <!-- On-site Operator Confirm / Toggle OK or NG -->
+        <div id="result-override-bar" class="override-bar">
+          <div class="override-label">ยืนยันหรือสลับสถานะหน้างาน (บันทึกทันทีลง Supabase):</div>
+          <div class="grid-2" style="gap:8px;">
+            <button type="button" id="btn-res-confirm-ok" class="btn btn-ok-outline btn-sm">
+              <i data-lucide="check-circle-2"></i>
+              <span>ยืนยัน OK (ผ่าน)</span>
+            </button>
+            <button type="button" id="btn-res-confirm-ng" class="btn btn-ng-outline btn-sm">
+              <i data-lucide="x-circle"></i>
+              <span>ยืนยัน NG (ไม่ผ่าน)</span>
+            </button>
+          </div>
+        </div>
+
         <!-- Action Buttons Bar -->
         <div class="grid-4">
           <a href="inspection.html" class="btn btn-primary btn-sm">
@@ -65,14 +80,14 @@
             </div>
 
             <div class="tabs-bar" style="margin-bottom:10px;">
-              <button type="button" class="tab-btn active" id="btn-view-annotated">YOLO Boxes</button>
+              <button type="button" class="tab-btn active" id="btn-view-annotated">กรอบ OK / NOK</button>
               <button type="button" class="tab-btn hidden" id="btn-view-heatmap">Heatmap</button>
               <button type="button" class="tab-btn hidden" id="btn-view-fgdebug">FG Debug</button>
               <button type="button" class="tab-btn" id="btn-view-original">Original</button>
             </div>
 
             <div class="camera-stage">
-              <img id="res-img-annotated" alt="YOLO Bounding Boxes" />
+              <img id="res-img-annotated" alt="OK / NOK Bounding Box" />
               <img id="res-img-heatmap" class="hidden" alt="PatchCore Anomaly Heatmap" />
               <img id="res-img-fgdebug" class="hidden" alt="Foreground Isolation Debug" />
               <img id="res-img-original" class="hidden" alt="Original Image" />
@@ -152,6 +167,7 @@
   </div>
 
   <script src="js/config.js"></script>
+  <script src="js/browser_vision.js"></script>
   <script src="js/layout.js"></script>
   <script src="js/result.js"></script>
 </body>

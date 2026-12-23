@@ -204,6 +204,52 @@ class YOLODetector:
         }
 
 
+def draw_verdict_frame(
+    image_bgr: np.ndarray,
+    fg_bbox: Optional[List[int]],
+    decision: str = "REVIEW",
+    score: Optional[float] = None,
+    threshold: Optional[float] = None,
+) -> np.ndarray:
+    """
+    Draw a clean OK / NOK verdict bounding box around the foreground object
+    without fabricating YOLO defect class names.
+    """
+    annotated = image_bgr.copy()
+    h, w = annotated.shape[:2]
+    if fg_bbox and len(fg_bbox) == 4:
+        x1, y1, x2, y2 = [int(v) for v in fg_bbox]
+    else:
+        x1, y1 = int(round(w * 0.08)), int(round(h * 0.08))
+        x2, y2 = int(round(w * 0.92)), int(round(h * 0.92))
+    x1, y1 = max(2, min(w - 10, x1)), max(2, min(h - 10, y1))
+    x2, y2 = max(x1 + 8, min(w - 2, x2)), max(y1 + 8, min(h - 2, y2))
+
+    d = str(decision or "REVIEW").upper()
+    if d == "OK":
+        color = (74, 163, 22)  # BGR green
+        tag = "OK"
+    elif d == "NG":
+        color = (38, 38, 220)  # BGR red
+        tag = "NOK"
+    else:
+        color = (6, 119, 217)  # BGR amber
+        tag = d
+
+    scale = max(0.55, min(1.2, w / 900.0))
+    thickness = max(2, int(round(3 * scale)))
+    cv2.rectangle(annotated, (x1, y1), (x2, y2), color, thickness)
+
+    label = f"{tag} · {score:.2f}" if score is not None else tag
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = max(0.52, 0.62 * scale)
+    (tw, th), _ = cv2.getTextSize(label, font, font_scale, 2)
+    ly = max(th + 12, y1)
+    cv2.rectangle(annotated, (x1, ly - th - 10), (min(w - 2, x1 + tw + 16), ly), color, -1)
+    cv2.putText(annotated, label, (x1 + 8, ly - 5), font, font_scale, (255, 255, 255), 2, cv2.LINE_AA)
+    return annotated
+
+
 def draw_inspection_annotations(
     image_bgr: np.ndarray,
     detections: List[Dict[str, Any]],

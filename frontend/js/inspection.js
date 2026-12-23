@@ -12,6 +12,7 @@
   let extraFiles = [];
   let savedProducts = [];
   let usePythonBackend = false;
+  let lastResult = null;
 
   document.addEventListener("DOMContentLoaded", async () => {
     QCLayout.mount("inspect");
@@ -103,6 +104,8 @@
     });
 
     document.getElementById("btn-run-inspection").addEventListener("click", runInspection);
+    document.getElementById("btn-confirm-ok")?.addEventListener("click", () => applyOperatorDecision("OK"));
+    document.getElementById("btn-confirm-ng")?.addEventListener("click", () => applyOperatorDecision("NG"));
 
     const setResultView = (mode) => {
       document.getElementById("tab-show-annotated").classList.toggle("active", mode === "annotated");
@@ -352,7 +355,71 @@
     }
   }
 
-  function renderInlineResult(res) {
+  function updateOverrideButtons(decision) {
+    const okBtn = document.getElementById("btn-confirm-ok");
+    const ngBtn = document.getElementById("btn-confirm-ng");
+    if (!okBtn || !ngBtn) return;
+    const d = String(decision || "").toUpperCase();
+    okBtn.className = `btn btn-sm ${d === "OK" ? "btn-ok" : "btn-ok-outline"}`;
+    ngBtn.className = `btn btn-sm ${d === "NG" ? "btn-ng" : "btn-ng-outline"}`;
+  }
+
+  async function applyOperatorDecision(newDecision) {
+    if (!lastResult) return;
+    const okBtn = document.getElementById("btn-confirm-ok");
+    const ngBtn = document.getElementById("btn-confirm-ng");
+    if (okBtn) okBtn.disabled = true;
+    if (ngBtn) ngBtn.disabled = true;
+
+    try {
+      let updated = null;
+      if (usePythonBackend && lastResult.id) {
+        updated = await QCApp.apiFetch(`/api/inspection/result/${encodeURIComponent(lastResult.id)}/decision`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: newDecision }),
+        });
+      } else {
+        let newAnnotatedUrl = lastResult.annotated_image_url;
+        if (window.QCBrowserVision && QCBrowserVision.renderManualVerdictImage && lastResult.original_image_url) {
+          const fgBbox =
+            (lastResult.opencv_analysis && lastResult.opencv_analysis.fg_bbox) ||
+            lastResult.fg_bbox ||
+            null;
+          try {
+            newAnnotatedUrl = await QCBrowserVision.renderManualVerdictImage(
+              lastResult.original_image_url,
+              fgBbox,
+              newDecision,
+              lastResult.score,
+              lastResult.threshold
+            );
+          } catch {
+            // keep existing annotated image if canvas redraw fails
+          }
+        }
+        updated = await QCApp.cloudUpdateInspectionDecision(lastResult, newDecision, {
+          annotated_image_url: newAnnotatedUrl,
+        });
+      }
+
+      if (updated) {
+        renderInlineResult(updated, { scroll: false });
+        QCApp.showToast(
+          `ยืนยันผล ${updated.decision} แล้ว${updated.synced_supabase !== false ? " (บันทึก Supabase แล้ว — หน้า Home อัปเดตทันที)" : ""}`,
+          updated.decision === "OK" ? "success" : "error"
+        );
+      }
+    } catch (err) {
+      QCApp.showToast(`บันทึกสถานะไม่สำเร็จ: ${err.message}`, "error", 4500);
+    } finally {
+      if (okBtn) okBtn.disabled = false;
+      if (ngBtn) ngBtn.disabled = false;
+    }
+  }
+
+  function renderInlineResult(res, opts = {}) {
+    lastResult = res;
     const sec = document.getElementById("inline-result-section");
     sec.classList.remove("hidden");
 
@@ -360,7 +427,8 @@
     banner.className = `verdict-banner ${res.decision}`;
     document.getElementById("inline-decision").textContent = res.decision;
     document.getElementById("inline-reason").textContent = res.decision_reason || "";
-    document.getElementById("inline-defect-count").textContent = res.defect_count;
+    document.getElementById("inline-defect-count").textContent = res.defect_count ?? 0;
+    updateOverrideButtons(res.decision);
 
     const targetId = res.id || res.inspection_code;
     document.getElementById("btn-view-full-report").href = `result.html?id=${encodeURIComponent(targetId)}`;
@@ -395,12 +463,10 @@
       }
     }
 
-    // Auto-select best initial view: FG Debug if user toggled Debug ON, Heatmap if PatchCore-only, else YOLO boxes
+    // Default to clean OK/NOK bounding box frame (never opaque heatmap unless clicked)
     const debugOn = document.getElementById("toggle-fg-debug")?.checked;
     if (debugOn && fgDebugUrl) {
       window._setInspectResultView("fgdebug");
-    } else if (boxes.length === 0 && heatUrl) {
-      window._setInspectResultView("heatmap");
     } else {
       window._setInspectResultView("annotated");
     }
@@ -432,8 +498,8 @@
             !res.model_ready
               ? "โมเดลยังไม่พร้อมหรือเกิดข้อผิดพลาด (NOT_VERIFIED) — ไม่สร้างกรอบจำลอง"
               : heatUrl
-              ? "โหมด PatchCore Anomaly Screening: คืนค่า anomaly_score, threshold และ Heatmap (ไม่มีกรอบชื่อตำหนิ — ใช้โมเดล YOLO .pt หากต้องการกรอบชื่อตำหนิ)"
-              : "YOLO ไม่พบกรอบตำหนิในภาพนี้"
+              ? "โหมด PatchCore Anomaly Screening: แสดงกรอบ OK / NOK บนภาพหลัก และสามารถกดแท็บ Heatmap เพื่อดูความเข้มของจุดผิดปกติได้"
+              : "ไม่พบกรอบตำหนิในภาพนี้"
           }</div>
         </div>`;
     } else {
@@ -455,7 +521,9 @@
     }
 
     if (window.lucide) window.lucide.createIcons();
-    sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (opts.scroll !== false) {
+      sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   }
 
   window.addEventListener("beforeunload", stopCameraStream);

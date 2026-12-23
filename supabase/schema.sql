@@ -105,6 +105,18 @@ ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS processing_time_m
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+-- Relax legacy NOT NULL constraints from older schemas if present
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'inspection_records' AND column_name = 'original_image_path'
+    ) THEN
+        ALTER TABLE public.inspection_records ALTER COLUMN original_image_path DROP NOT NULL;
+        ALTER TABLE public.inspection_records ALTER COLUMN original_image_path SET DEFAULT '';
+    END IF;
+END $$;
+
 ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS setting_key TEXT;
 ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS setting_value TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();

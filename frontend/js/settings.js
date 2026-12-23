@@ -752,8 +752,15 @@
   // VISION & SYSTEM SETTINGS
   // ------------------------------------------------------------------
   function bindSettingsForm() {
+    const pcThresh = document.getElementById("set-patchcore-thresh");
     const conf = document.getElementById("set-conf");
     const iou = document.getElementById("set-iou");
+    if (pcThresh) {
+      pcThresh.addEventListener("input", () => {
+        const lbl = document.getElementById("lbl-patchcore-thresh");
+        if (lbl) lbl.textContent = Number(pcThresh.value).toFixed(2);
+      });
+    }
     conf.addEventListener("input", () => (document.getElementById("lbl-conf").textContent = conf.value));
     iou.addEventListener("input", () => (document.getElementById("lbl-iou").textContent = iou.value));
 
@@ -770,6 +777,7 @@
         active_model: document.getElementById("set-active-model").value,
         yolo_imgsz: document.getElementById("set-yolo-imgsz")?.value || "640",
         patchcore_imgsz: document.getElementById("set-patchcore-imgsz")?.value || "256",
+        patchcore_threshold: pcThresh ? pcThresh.value : "0.45",
         use_foreground_isolation: document.getElementById("set-fg-iso-default")?.value || "true",
         min_training_images: document.getElementById("set-min-train").value,
         confidence_threshold: conf.value,
@@ -824,6 +832,12 @@
       if (document.getElementById("set-patchcore-imgsz")) document.getElementById("set-patchcore-imgsz").value = s.patchcore_imgsz || "256";
       if (document.getElementById("set-fg-iso-default")) document.getElementById("set-fg-iso-default").value = s.use_foreground_isolation || "true";
       document.getElementById("set-min-train").value = s.min_training_images || "10";
+      if (document.getElementById("set-patchcore-thresh")) {
+        const ptVal = s.patchcore_threshold || "0.45";
+        document.getElementById("set-patchcore-thresh").value = ptVal;
+        const lbl = document.getElementById("lbl-patchcore-thresh");
+        if (lbl) lbl.textContent = Number(ptVal).toFixed(2);
+      }
       document.getElementById("set-conf").value = s.confidence_threshold || "0.35";
       document.getElementById("lbl-conf").textContent = s.confidence_threshold || "0.35";
       document.getElementById("set-iou").value = s.iou_threshold || "0.45";

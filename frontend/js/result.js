@@ -46,6 +46,78 @@
     });
 
     document.getElementById("btn-sync-supabase").addEventListener("click", syncToSupabase);
+    document.getElementById("btn-res-confirm-ok")?.addEventListener("click", () => applyResultDecision("OK"));
+    document.getElementById("btn-res-confirm-ng")?.addEventListener("click", () => applyResultDecision("NG"));
+  }
+
+  function updateResultOverrideButtons(decision) {
+    const okBtn = document.getElementById("btn-res-confirm-ok");
+    const ngBtn = document.getElementById("btn-res-confirm-ng");
+    if (!okBtn || !ngBtn) return;
+    const d = String(decision || "").toUpperCase();
+    okBtn.className = `btn btn-sm ${d === "OK" ? "btn-ok" : "btn-ok-outline"}`;
+    ngBtn.className = `btn btn-sm ${d === "NG" ? "btn-ng" : "btn-ng-outline"}`;
+  }
+
+  async function applyResultDecision(newDecision) {
+    if (!currentRecord) return;
+    const okBtn = document.getElementById("btn-res-confirm-ok");
+    const ngBtn = document.getElementById("btn-res-confirm-ng");
+    if (okBtn) okBtn.disabled = true;
+    if (ngBtn) ngBtn.disabled = true;
+
+    try {
+      let updated = null;
+      if (QCApp.hasPythonBackend() && currentRecord.id && !String(currentRecord.id).startsWith("QC-")) {
+        try {
+          updated = await QCApp.apiFetch(`/api/inspection/result/${encodeURIComponent(currentRecord.id)}/decision`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ decision: newDecision }),
+          });
+        } catch {
+          // fallback to cloud update
+        }
+      }
+
+      if (!updated) {
+        let newAnnotatedUrl = currentRecord.annotated_image_url;
+        if (window.QCBrowserVision && QCBrowserVision.renderManualVerdictImage && currentRecord.original_image_url) {
+          const fgBbox =
+            (currentRecord.opencv_analysis && currentRecord.opencv_analysis.fg_bbox) ||
+            currentRecord.fg_bbox ||
+            null;
+          try {
+            newAnnotatedUrl = await QCBrowserVision.renderManualVerdictImage(
+              QCApp.mediaUrl(currentRecord.original_image_url),
+              fgBbox,
+              newDecision,
+              currentRecord.score,
+              currentRecord.threshold
+            );
+          } catch {
+            // keep existing annotated image
+          }
+        }
+        updated = await QCApp.cloudUpdateInspectionDecision(currentRecord, newDecision, {
+          annotated_image_url: newAnnotatedUrl,
+        });
+      }
+
+      if (updated) {
+        currentRecord = updated;
+        renderRecord(updated);
+        QCApp.showToast(
+          `อัปเดตผลเป็น ${updated.decision} และบันทึก Supabase แล้ว`,
+          updated.decision === "OK" ? "success" : "error"
+        );
+      }
+    } catch (err) {
+      QCApp.showToast(`อัปเดตสถานะไม่สำเร็จ: ${err.message}`, "error", 4500);
+    } finally {
+      if (okBtn) okBtn.disabled = false;
+      if (ngBtn) ngBtn.disabled = false;
+    }
   }
 
   async function loadResult(id) {
@@ -89,6 +161,7 @@
     document.getElementById("res-reason").textContent = rec.decision_reason || "-";
     document.getElementById("res-product-badge").textContent = rec.product_id || "No Product ID";
     document.getElementById("res-date").textContent = QCApp.formatDateTime(rec.created_at);
+    updateResultOverrideButtons(rec.decision);
 
     const modelTag = document.getElementById("res-model-tag");
     modelTag.textContent = rec.model_used || "Not Ready";
@@ -112,9 +185,8 @@
       fgImg.src = QCApp.mediaUrl(fgUrl);
       fgTab.classList.remove("hidden");
     }
-    const boxes = rec.boxes || rec.detections || [];
-    if (boxes.length === 0 && heatUrl && window._switchResView) {
-      window._switchResView("heatmap");
+    if (window._switchResView) {
+      window._switchResView("annotated");
     }
 
     // Multi-angle strip
@@ -237,35 +309,17 @@
   async function syncToSupabase() {
     if (!currentRecord) return;
     try {
-      await QCApp.supabaseRequest("inspection_records?on_conflict=inspection_code", "", {
-        method: "POST",
-        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-        body: JSON.stringify({
-          inspection_code: currentRecord.inspection_code,
-          product_id: currentRecord.product_id || "",
-          part_number: currentRecord.part_number || "",
-          product_name: currentRecord.product_name || "",
-          material: currentRecord.material || "",
-          work_order: currentRecord.work_order || "",
-          original_image_url: QCApp.mediaUrl(currentRecord.original_image_url || ""),
-          annotated_image_url: QCApp.mediaUrl(currentRecord.annotated_image_url || ""),
-          decision: currentRecord.decision || "REVIEW",
-          decision_reason: currentRecord.decision_reason || "",
-          model_used: currentRecord.model_used || "",
-          model_ready: Boolean(currentRecord.model_ready),
-          defect_count: Number(currentRecord.defect_count || 0),
-          ok_region_count: Number(currentRecord.ok_region_count || 0),
-          avg_confidence: Number(currentRecord.avg_confidence || 0),
-          opencv_summary: currentRecord.opencv_analysis || {},
-          detections: currentRecord.detections || [],
-          measurement: currentRecord.measurement || {},
-          verifications: currentRecord.verifications || [],
-          processing_time_ms: Number(currentRecord.processing_time_ms || 0),
-          defect_only_mode: Boolean(currentRecord.defect_only_mode),
-          created_at: currentRecord.created_at,
-        }),
+      const saved = await QCApp.cloudSaveInspection({
+        ...currentRecord,
+        original_image_url: QCApp.mediaUrl(currentRecord.original_image_url || ""),
+        annotated_image_url: QCApp.mediaUrl(currentRecord.annotated_image_url || ""),
       });
-      QCApp.showToast("บันทึกข้อมูลไปยัง Supabase Cloud สำเร็จ", "success");
+      if (saved.synced_supabase) {
+        currentRecord = saved;
+        QCApp.showToast("บันทึกข้อมูลไปยัง Supabase Cloud สำเร็จ", "success");
+      } else {
+        QCApp.showToast(`Sync Supabase ไม่สำเร็จ: ${saved.sync_error || "Unknown error"}`, "warning", 5000);
+      }
     } catch (err) {
       QCApp.showToast(`Sync Supabase ไม่สำเร็จ: ${err.message}`, "warning", 5000);
     }

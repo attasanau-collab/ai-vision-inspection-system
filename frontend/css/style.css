@@ -633,9 +633,43 @@ img {
   color: #fff;
 }
 
+.btn-ok-outline {
+  background: var(--surface);
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+}
+
+.btn-ok-outline:hover:not(:disabled) {
+  background: var(--ok-soft);
+}
+
 .btn-ng {
   background: var(--ng);
   color: #fff;
+}
+
+.btn-ng-outline {
+  background: var(--surface);
+  color: var(--ng-text);
+  border-color: var(--ng-border);
+}
+
+.btn-ng-outline:hover:not(:disabled) {
+  background: var(--ng-soft);
+}
+
+.override-bar {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.override-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
 }
 
 .btn-danger-outline {

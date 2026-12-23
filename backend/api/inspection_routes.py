@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from backend.database import (
     RESULTS_DIR,
@@ -34,6 +35,7 @@ from backend.database import (
 from backend.services import (
     decision_engine,
     draw_inspection_annotations,
+    draw_verdict_frame,
     generate_inspection_pdf,
     measurement_service,
     opencv_processor,
@@ -45,6 +47,11 @@ from backend.services import (
 )
 
 router = APIRouter(prefix="/api", tags=["inspection"])
+
+
+class DecisionOverrideRequest(BaseModel):
+    decision: str
+    reason: Optional[str] = None
 
 
 def _save_upload_file(upload: UploadFile, target_dir: Path, prefix: str = "img") -> Path:
@@ -459,13 +466,25 @@ async def run_inspection(
         settings=settings,
     )
 
-    # Render real YOLO boxes ONLY (if PatchCore-only, annotated image shows clean image without fake boxes)
-    annotated_bgr = draw_inspection_annotations(
-        image_bgr=image_bgr,
-        detections=real_boxes,
-        opencv_contours=None,
-        decision=decision,
-    )
+    # Render real YOLO boxes when present; otherwise if PatchCore ran, render a clean OK / NOK verdict frame
+    # around the foreground object (keeping JSON `boxes: []` strictly free of fabricated defect classes)
+    if real_boxes:
+        annotated_bgr = draw_inspection_annotations(
+            image_bgr=image_bgr,
+            detections=real_boxes,
+            opencv_contours=None,
+            decision=decision,
+        )
+    elif pc_ready and decision in ("OK", "NG"):
+        annotated_bgr = draw_verdict_frame(
+            image_bgr=image_bgr,
+            fg_bbox=pc_res.get("foreground_bbox"),
+            decision=decision,
+            score=contract_score,
+            threshold=contract_threshold,
+        )
+    else:
+        annotated_bgr = image_bgr.copy()
     insp_code = f"INS-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
     annotated_path = RESULTS_DIR / f"{insp_code}_annotated.jpg"
     cv2.imwrite(str(annotated_path), annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
@@ -631,6 +650,97 @@ def get_inspection_result(inspection_id: str):
     if not row:
         raise HTTPException(status_code=404, detail="Inspection record not found.")
     return _hydrate_inspection(dict(row))
+
+
+@router.patch("/inspection/result/{inspection_id}/decision")
+def override_inspection_decision(inspection_id: str, body: DecisionOverrideRequest):
+    """Allow on-site operator to confirm or toggle OK / NG decision and sync immediately to Supabase."""
+    new_decision = body.decision.strip().upper()
+    if new_decision not in ("OK", "NG", "REVIEW"):
+        raise HTTPException(status_code=400, detail="Decision must be OK, NG, or REVIEW.")
+
+    conn = get_connection()
+    if inspection_id.isdigit():
+        row = conn.execute("SELECT * FROM inspection_records WHERE id = ?", (int(inspection_id),)).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM inspection_records WHERE inspection_code = ?", (inspection_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Inspection record not found.")
+
+    rec = dict(row)
+    insp_id = rec["id"]
+    try:
+        cv_summary = json.loads(rec.get("opencv_summary") or "{}")
+    except Exception:
+        cv_summary = {}
+
+    score_val = cv_summary.get("contract_score")
+    thresh_val = cv_summary.get("contract_threshold")
+    score_txt = f" · Score {float(score_val):.3f}" if score_val is not None else ""
+    reason = (body.reason or "").strip() or (
+        f"ผู้ตรวจสอบหน้างานยืนยันผ่านมาตรฐาน (OK){score_txt}"
+        if new_decision == "OK"
+        else f"ผู้ตรวจสอบหน้างานยืนยันพบตำหนิ / ไม่ผ่านมาตรฐาน (NG){score_txt}"
+        if new_decision == "NG"
+        else "ผู้ตรวจสอบกำหนดให้รอตรวจสอบซ้ำ (REVIEW)"
+    )
+
+    cv_summary["operator_override"] = {
+        "previous_decision": rec.get("decision", "REVIEW"),
+        "confirmed_decision": new_decision,
+        "updated_at": utc_now_iso(),
+    }
+
+    # Redraw annotated OK / NOK frame if no YOLO boxes exist so saved image matches confirmed status
+    det_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM detection_results WHERE inspection_id = ?", (insp_id,)).fetchone()["cnt"]
+    orig_path = Path(rec.get("original_image_path") or "")
+    ann_path = Path(rec.get("annotated_image_path") or "")
+    if det_cnt == 0 and orig_path.exists() and ann_path.parent.exists():
+        img = cv2.imread(str(orig_path))
+        if img is not None:
+            fg_bbox = (cv_summary.get("foreground_isolation") or {}).get("bbox")
+            redrawn = draw_verdict_frame(
+                image_bgr=img,
+                fg_bbox=fg_bbox,
+                decision=new_decision,
+                score=float(score_val) if score_val is not None else None,
+                threshold=float(thresh_val) if thresh_val is not None else None,
+            )
+            cv2.imwrite(str(ann_path), redrawn, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+    new_defect_count = 0 if new_decision == "OK" else max(1, int(rec.get("defect_count") or 0))
+    new_ok_count = max(1, int(rec.get("ok_region_count") or 0)) if new_decision == "OK" else 0
+
+    conn.execute(
+        """
+        UPDATE inspection_records
+        SET decision = ?, decision_reason = ?, defect_count = ?, ok_region_count = ?,
+            opencv_summary = ?, synced_supabase = 0
+        WHERE id = ?
+        """,
+        (
+            new_decision,
+            reason,
+            new_defect_count,
+            new_ok_count,
+            json.dumps(cv_summary, ensure_ascii=False),
+            insp_id,
+        ),
+    )
+    conn.commit()
+    updated_row = conn.execute("SELECT * FROM inspection_records WHERE id = ?", (insp_id,)).fetchone()
+    conn.close()
+
+    hydrated = _hydrate_inspection(dict(updated_row))
+    synced = supabase_sync.sync_inspection(hydrated)
+    if synced:
+        conn2 = get_connection()
+        conn2.execute("UPDATE inspection_records SET synced_supabase = 1 WHERE id = ?", (insp_id,))
+        conn2.commit()
+        conn2.close()
+        hydrated["synced_supabase"] = True
+    return hydrated
 
 
 @router.get("/inspection/result/{inspection_id}/pdf")

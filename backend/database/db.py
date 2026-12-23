@@ -34,6 +34,7 @@ DEFAULT_SETTINGS = {
     "inspection_mode": "auto",  # auto | yolo | patchcore | both
     "yolo_imgsz": "640",
     "patchcore_imgsz": "256",
+    "patchcore_threshold": "0.45",
     "use_foreground_isolation": "true",
     "defect_classes": json.dumps([
         "Scratch",

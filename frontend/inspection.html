@@ -164,7 +164,7 @@
           <a id="btn-view-full-report" href="#" class="btn btn-primary btn-sm">ดูรายงานละเอียด + 10 ข้อ</a>
         </div>
 
-        <div id="inline-verdict-banner" class="verdict-banner REVIEW" style="margin-bottom:14px;">
+        <div id="inline-verdict-banner" class="verdict-banner REVIEW" style="margin-bottom:12px;">
           <div>
             <div style="font-size:12px;font-weight:600;opacity:0.8;">FINAL DECISION</div>
             <div class="verdict-code" id="inline-decision">REVIEW</div>
@@ -176,16 +176,31 @@
           </div>
         </div>
 
-        <!-- Image View Tabs: YOLO Boxes | PatchCore Heatmap | Foreground Debug | Original -->
+        <!-- On-site Operator Confirm / Toggle OK or NG -->
+        <div id="inline-override-bar" class="override-bar" style="margin-bottom:14px;">
+          <div class="override-label">ยืนยันหรือสลับสถานะหน้างาน (บันทึกอัตโนมัติลง Supabase):</div>
+          <div class="grid-2" style="gap:8px;">
+            <button type="button" id="btn-confirm-ok" class="btn btn-ok-outline btn-sm">
+              <i data-lucide="check-circle-2"></i>
+              <span>ยืนยัน OK (ผ่าน)</span>
+            </button>
+            <button type="button" id="btn-confirm-ng" class="btn btn-ng-outline btn-sm">
+              <i data-lucide="x-circle"></i>
+              <span>ยืนยัน NG (ไม่ผ่าน)</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Image View Tabs: OK/NOK Frame | PatchCore Heatmap | Foreground Debug | Original -->
         <div class="tabs-bar" style="margin-bottom:10px;">
-          <button type="button" class="tab-btn active" id="tab-show-annotated">YOLO Boxes</button>
+          <button type="button" class="tab-btn active" id="tab-show-annotated">กรอบ OK / NOK</button>
           <button type="button" class="tab-btn hidden" id="tab-show-heatmap">Heatmap</button>
           <button type="button" class="tab-btn hidden" id="tab-show-fgdebug">FG Debug</button>
           <button type="button" class="tab-btn" id="tab-show-original">Original</button>
         </div>
 
         <div class="camera-stage" style="margin-bottom:14px;">
-          <img id="result-annotated-img" alt="YOLO Bounding Boxes" />
+          <img id="result-annotated-img" alt="OK / NOK Bounding Box" />
           <img id="result-heatmap-img" class="hidden" alt="PatchCore Anomaly Heatmap" />
           <img id="result-fgdebug-img" class="hidden" alt="Foreground Isolation Debug" />
           <img id="result-original-img" class="hidden" alt="Original image" />
@@ -201,7 +216,7 @@
             <div class="kv-v tabular" id="inline-score-threshold">-</div>
           </div>
           <div class="kv-item">
-            <div class="kv-k">YOLO Boxes (NOK / OK)</div>
+            <div class="kv-k">สถานะกรอบ (NOK / OK)</div>
             <div class="kv-v tabular" id="inline-ok-nok">-</div>
           </div>
           <div class="kv-item">

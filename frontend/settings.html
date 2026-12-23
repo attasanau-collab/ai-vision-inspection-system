@@ -357,13 +357,19 @@
 
             <div class="grid-2">
               <div class="form-group">
-                <label class="form-label" for="set-conf">Confidence Threshold: <strong id="lbl-conf">0.35</strong></label>
-                <input id="set-conf" type="range" min="0.1" max="0.95" step="0.05" value="0.35" />
+                <label class="form-label" for="set-patchcore-thresh">PatchCore Anomaly Threshold: <strong id="lbl-patchcore-thresh">0.45</strong></label>
+                <input id="set-patchcore-thresh" type="range" min="0.20" max="0.85" step="0.02" value="0.45" />
+                <span class="form-hint">ค่าสูงขึ้น = ลด False NG (ผ่อนปรนขึ้น) · ค่าต่ำลง = ตรวจละเอียดขึ้น (แนะนำ 0.42–0.55)</span>
               </div>
               <div class="form-group">
-                <label class="form-label" for="set-iou">IoU Threshold: <strong id="lbl-iou">0.45</strong></label>
-                <input id="set-iou" type="range" min="0.1" max="0.95" step="0.05" value="0.45" />
+                <label class="form-label" for="set-conf">YOLO Confidence Threshold: <strong id="lbl-conf">0.35</strong></label>
+                <input id="set-conf" type="range" min="0.1" max="0.95" step="0.05" value="0.35" />
               </div>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="set-iou">YOLO IoU Threshold: <strong id="lbl-iou">0.45</strong></label>
+              <input id="set-iou" type="range" min="0.1" max="0.95" step="0.05" value="0.45" />
             </div>
 
             <div class="form-group">
