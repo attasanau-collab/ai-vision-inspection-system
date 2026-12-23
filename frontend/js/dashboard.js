@@ -36,21 +36,22 @@
     }
 
     // Standalone Supabase Cloud Mode (Vercel default)
-    const [rows, model] = await Promise.all([
+    const [rows, model, aiStatus] = await Promise.all([
       QCApp.cloudListInspections(),
       QCApp.cloudGetBrowserModel(),
+      QCApp.getAIVisionStatus(),
     ]);
-    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    const ready = Boolean(aiStatus.ready || (model && (model.ok_templates?.length || model.defect_prototypes?.length)));
 
     if (sourceBadge) {
-      sourceBadge.textContent = "Supabase Cloud";
-      sourceBadge.className = "badge badge-blue";
+      sourceBadge.textContent = aiStatus.ready ? "AI Vision + Supabase" : "Supabase Cloud";
+      sourceBadge.className = aiStatus.ready ? "badge badge-ok" : "badge badge-blue";
     }
     if (!ready && alertEl) {
       alertEl.classList.remove("hidden");
-      document.getElementById("model-alert-title").textContent = "ยังไม่ได้เทรนโมเดล (โหมด Supabase Cloud)";
+      document.getElementById("model-alert-title").textContent = "เปิดใช้งาน AI Vision อัตโนมัติ หรือเทรนโมเดล 10 ภาพ";
       document.getElementById("model-alert-desc").textContent =
-        "กรุณาไปที่หน้า Settings -> เทรนโมเดล (10 ภาพ) เพื่อสอนจุดดี (OK) และจุดเสีย (NOK) บนมือถือได้เลยโดยไม่ต้องเปิดคอมพิวเตอร์";
+        "ใส่ Gemini Vision API Key (ฟรี) ในหน้า Settings เพื่อให้ AI จับภาพวิเคราะห์ตำหนิได้เองทันที หรือเทรนโมเดลจากภาพจริง 10 ภาพ";
     }
     renderDashboard(computeStats(rows || []));
   }

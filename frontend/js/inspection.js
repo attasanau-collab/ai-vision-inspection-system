@@ -40,11 +40,12 @@
 
     // Standalone Supabase Cloud Mode
     usePythonBackend = false;
-    const [model, prods] = await Promise.all([
+    const [model, prods, aiStatus] = await Promise.all([
       QCApp.cloudGetBrowserModel(),
       QCApp.cloudListProducts(),
+      QCApp.getAIVisionStatus(),
     ]);
-    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    const ready = Boolean(aiStatus.ready || (model && (model.ok_templates?.length || model.defect_prototypes?.length)));
     if (!ready) {
       document.getElementById("inspect-model-warning").classList.remove("hidden");
     }
@@ -311,10 +312,11 @@
           body: fd,
         });
       } else {
-        // Standalone Mobile Vision + Supabase Cloud Mode
-        const [model, settingsBundle] = await Promise.all([
+        // Standalone Auto AI Vision + Scale-Invariant Mobile CV + Supabase Cloud Mode
+        const [model, settingsBundle, trainingSamples] = await Promise.all([
           QCApp.cloudGetBrowserModel(),
           QCApp.cloudGetSettings(),
+          QCApp.cloudListTrainingSamples(),
         ]);
         const prodStd = savedProducts.find((p) => p.product_id === productInfo.product_id) || null;
         const computed = await QCBrowserVision.inspectImage(
@@ -322,8 +324,9 @@
           productInfo,
           prodStd,
           model,
-          settingsBundle.settings,
-          defectOnly
+          settingsBundle,
+          defectOnly,
+          trainingSamples
         );
         result = await QCApp.cloudSaveInspection(computed);
       }
@@ -387,11 +390,13 @@
       list.innerHTML = res.detections
         .map((d) => {
           const isOk = d.status_tag === "OK";
+          const detailLine = d.detail_th ? `<div class="list-sub" style="color:var(--text-secondary);">${QCApp.escapeHtml(d.detail_th)}</div>` : "";
           return `
             <div class="list-row">
               <span class="badge ${isOk ? "badge-ok" : "badge-ng"}">${isOk ? "OK" : "NOK"}</span>
               <div class="list-meta">
                 <div class="list-title">${QCApp.escapeHtml(d.class_name)}</div>
+                ${detailLine}
                 <div class="list-sub">Confidence: ${(d.confidence * 100).toFixed(1)}% · Source: ${QCApp.escapeHtml(d.source)} · Area: ${d.area_px} px²</div>
               </div>
             </div>`;

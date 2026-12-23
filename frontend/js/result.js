@@ -125,11 +125,13 @@
         .map((d) => {
           const isOk = d.status_tag === "OK";
           const bboxTxt = Array.isArray(d.bbox) ? d.bbox.map((v) => Math.round(v)).join(", ") : "-";
+          const detailLine = d.detail_th ? `<div class="list-sub" style="color:var(--text-secondary);">${QCApp.escapeHtml(d.detail_th)}</div>` : "";
           return `
             <div class="list-row">
               <span class="badge ${isOk ? "badge-ok" : "badge-ng"}">${isOk ? "OK" : "NOK"}</span>
               <div class="list-meta">
                 <div class="list-title">${QCApp.escapeHtml(d.class_name)}</div>
+                ${detailLine}
                 <div class="list-sub">Confidence ${(d.confidence * 100).toFixed(1)}% · Box [${bboxTxt}] · ${d.source || ""}</div>
               </div>
             </div>`;

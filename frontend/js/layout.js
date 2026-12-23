@@ -97,21 +97,30 @@ window.QCLayout = (() => {
     }
 
     // Standalone Vercel + Supabase Cloud Mode
-    const model = await QCApp.cloudGetBrowserModel();
-    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    const [model, aiStatus] = await Promise.all([
+      QCApp.cloudGetBrowserModel(),
+      QCApp.getAIVisionStatus(),
+    ]);
+    const localTrained = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    const ready = Boolean(aiStatus.ready || localTrained);
+
     if (bDot) bDot.className = "status-dot online";
-    if (bText) bText.textContent = "Supabase Cloud Mode";
+    if (bText) bText.textContent = aiStatus.ready ? "AI Vision + Supabase" : "Supabase Cloud Mode";
     if (mDot) mDot.className = ready ? "status-dot online" : "status-dot warn";
     if (mText) {
-      mText.textContent = ready ? `Cloud Model (${model.sample_count} imgs)` : "Model: Not Trained (0/10)";
+      mText.textContent = aiStatus.ready
+        ? `Auto AI Vision${localTrained ? ` + ${model.sample_count} Refs` : ""}`
+        : localTrained
+        ? `Cloud Model (${model.sample_count} imgs)`
+        : "Setup AI Key / Train 10";
     }
     if (headerPill) {
       headerPill.className = `badge ${ready ? "badge-ok" : "badge-review"}`;
       headerPill.innerHTML = `<span class="status-dot ${ready ? "online" : "warn"}"></span>${
-        ready ? "Supabase · Ready" : "Train 10 Photos"
+        aiStatus.ready ? "AI Vision Ready" : localTrained ? "Model Ready" : "Setup AI / Train"
       }`;
     }
-    return { mode: "supabase", model_ready: ready, model };
+    return { mode: "supabase", model_ready: ready, ai_ready: aiStatus.ready, model };
   }
 
   return { mount, refreshStatusPills };

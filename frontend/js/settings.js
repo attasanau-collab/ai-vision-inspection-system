@@ -37,7 +37,8 @@
     }
 
     if (window.location.hash === "#train") activateTab("train");
-    await Promise.all([loadTrainingSamples(), loadTrainingStatus(), loadProducts(), loadSettings()]);
+    if (window.location.hash === "#ai") activateTab("connection");
+    await Promise.all([loadTrainingSamples(), loadTrainingStatus(), loadProducts(), loadSettings(), refreshAIVisionBadge()]);
   });
 
   function bindTabs() {
@@ -769,13 +770,57 @@
   }
 
   // ------------------------------------------------------------------
-  // BACKEND & SUPABASE CONNECTION
+  // AI VISION, BACKEND & SUPABASE CONNECTION
   // ------------------------------------------------------------------
+  async function refreshAIVisionBadge() {
+    const badge = document.getElementById("ai-vision-status-badge");
+    if (!badge) return;
+    const st = await QCApp.getAIVisionStatus(true);
+    if (st.server_key_configured) {
+      badge.textContent = "Ready (Vercel Server Key)";
+      badge.className = "badge badge-ok";
+    } else if (st.local_key_configured) {
+      badge.textContent = "Ready (Device Key)";
+      badge.className = "badge badge-ok";
+    } else {
+      badge.textContent = "Not Configured";
+      badge.className = "badge badge-review";
+    }
+  }
+
   function bindConnectionForm() {
     const sb = QCApp.getSupabaseConfig();
     document.getElementById("conn-backend-url").value = QCApp.getBackendUrl();
     document.getElementById("conn-sb-url").value = sb.url;
     document.getElementById("conn-sb-key").value = sb.key;
+    const gInput = document.getElementById("conn-gemini-key");
+    if (gInput) gInput.value = QCApp.getGeminiApiKey();
+
+    const btnSaveAi = document.getElementById("btn-save-ai-key");
+    if (btnSaveAi) {
+      btnSaveAi.addEventListener("click", async () => {
+        const key = (document.getElementById("conn-gemini-key").value || "").trim();
+        if (!key) {
+          QCApp.showToast("กรุณาวาง Gemini API Key ก่อนบันทึก", "warning");
+          return;
+        }
+        QCApp.setGeminiApiKey(key);
+        await refreshAIVisionBadge();
+        QCLayout.refreshStatusPills();
+        QCApp.showToast("เปิดใช้งาน Auto AI Vision แล้ว! ไปที่หน้า Inspect เพื่อถ่ายภาพตรวจได้ทันที", "success", 4500);
+      });
+    }
+
+    const btnClearAi = document.getElementById("btn-clear-ai-key");
+    if (btnClearAi) {
+      btnClearAi.addEventListener("click", async () => {
+        QCApp.setGeminiApiKey("");
+        document.getElementById("conn-gemini-key").value = "";
+        await refreshAIVisionBadge();
+        QCLayout.refreshStatusPills();
+        QCApp.showToast("ล้าง AI Key ในเครื่องนี้แล้ว", "info");
+      });
+    }
 
     document.getElementById("btn-save-conn").addEventListener("click", async () => {
       const bUrl = document.getElementById("conn-backend-url").value.trim();

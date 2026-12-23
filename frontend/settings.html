@@ -366,12 +366,40 @@
       </div>
 
       <!-- ================================================================
-           TAB 4: BACKEND & SUPABASE CONNECTION
+           TAB 4: AI VISION, BACKEND & SUPABASE CONNECTION
            ================================================================ -->
       <div id="panel-connection" class="hidden stack-16">
+        <!-- Auto AI Vision Card -->
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title"><i data-lucide="server"></i> การเชื่อมต่อ FastAPI Backend & Supabase Cloud</h2>
+            <h2 class="card-title"><i data-lucide="scan-eye"></i> Auto AI Vision (ตรวจจับตำหนิอัตโนมัติด้วย Gemini 2.5 Flash)</h2>
+            <span id="ai-vision-status-badge" class="badge badge-neutral">Checking...</span>
+          </div>
+
+          <p class="form-hint" style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">
+            เปิดใช้งานเพื่อให้ AI วิเคราะห์ภาพสินค้าได้เองทันที (ไม่ต้องเทรนก่อนก็ได้) ว่าสินค้าผ่าน (<strong>OK</strong>) หรือมีตำหนิ (<strong>NG</strong>) พร้อมวาดกรอบสีเขียว/แดง และอธิบายจุดเสียเป็นภาษาไทย และหากคุณมีภาพเทรน 10 ภาพ ระบบจะส่งภาพอ้างอิงให้ AI ดูร่วมด้วยเพื่อให้แม่นยำตามมาตรฐานโรงงานของคุณยิ่งขึ้น
+          </p>
+
+          <div class="stack-12">
+            <div class="form-group">
+              <label class="form-label" for="conn-gemini-key">Gemini Vision API Key (สมัครฟรีได้ที่ Google AI Studio)</label>
+              <input id="conn-gemini-key" type="password" class="form-input" placeholder="AIzaSy..." autocomplete="off" />
+              <span class="form-hint">
+                รับ Key ฟรีที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:underline;">aistudio.google.com/apikey</a>
+                · หรือตั้งค่า <code>GEMINI_API_KEY</code> ใน Vercel Environment Variables เพื่อให้ทุกเครื่องใช้งานได้ทันทีโดยไม่ต้องกรอก Key ซ้ำ
+              </span>
+            </div>
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="btn-save-ai-key" class="btn btn-primary btn-sm">บันทึก AI Vision Key</button>
+              <button type="button" id="btn-clear-ai-key" class="btn btn-secondary btn-sm">ล้าง Key ในเครื่องนี้</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="server"></i> การเชื่อมต่อ Supabase Cloud & Python FastAPI (ทางเลือก)</h2>
           </div>
 
           <div class="stack-12">

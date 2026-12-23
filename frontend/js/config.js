@@ -71,6 +71,51 @@ window.QCApp = (() => {
     if (key) localStorage.setItem("qc_supabase_key", key.trim());
   }
 
+  function getGeminiApiKey() {
+    return (localStorage.getItem("qc_gemini_api_key") || "").trim();
+  }
+
+  function setGeminiApiKey(key) {
+    const clean = (key || "").trim();
+    if (clean) localStorage.setItem("qc_gemini_api_key", clean);
+    else localStorage.removeItem("qc_gemini_api_key");
+  }
+
+  let _serverAiStatusCache = null;
+  async function getAIVisionStatus(forceRefresh = false) {
+    if (_serverAiStatusCache && !forceRefresh) {
+      const localKey = getGeminiApiKey();
+      return {
+        ..._serverAiStatusCache,
+        local_key_configured: Boolean(localKey),
+        ready: Boolean(_serverAiStatusCache.server_key_configured || localKey),
+      };
+    }
+    let serverConfigured = false;
+    let endpointAvailable = false;
+    try {
+      const r = await fetch("/api/ai-inspect", { method: "GET" });
+      if (r.ok) {
+        const j = await r.json();
+        endpointAvailable = Boolean(j.available);
+        serverConfigured = Boolean(j.server_key_configured);
+      }
+    } catch {
+      // local static / FastAPI without Vercel serverless function
+    }
+    _serverAiStatusCache = {
+      endpoint_available: endpointAvailable,
+      server_key_configured: serverConfigured,
+      model: "gemini-2.5-flash",
+    };
+    const localKey = getGeminiApiKey();
+    return {
+      ..._serverAiStatusCache,
+      local_key_configured: Boolean(localKey),
+      ready: Boolean(serverConfigured || localKey),
+    };
+  }
+
   function mediaUrl(path) {
     if (!path) return "";
     if (path.startsWith("http://") || path.startsWith("https://") || path.startsWith("data:")) {
@@ -467,6 +512,9 @@ window.QCApp = (() => {
     setBackendUrl,
     getSupabaseConfig,
     setSupabaseConfig,
+    getGeminiApiKey,
+    setGeminiApiKey,
+    getAIVisionStatus,
     mediaUrl,
     apiFetch,
     supabaseRequest,

@@ -23,14 +23,17 @@
         <span id="header-status-pill" class="badge badge-neutral">Checking...</span>
       </header>
 
-      <!-- Model not ready warning -->
+      <!-- Model / AI Vision not ready warning -->
       <div id="inspect-model-warning" class="alert alert-warning hidden" style="margin-bottom:14px;">
         <i data-lucide="alert-triangle"></i>
         <div>
-          <strong>โมเดลตรวจจับตำหนิยังไม่พร้อมใช้งาน</strong>
+          <strong>ยังไม่ได้เปิดใช้งาน AI Vision อัตโนมัติ หรือเทรนโมเดล 10 ภาพ</strong>
           <div style="margin-top:2px;">
-            ระบบจะวิเคราะห์ OpenCV ได้ แต่จะไม่ตัดสิน OK จนกว่าจะเทรนโมเดล 10 ภาพ หรืออัปโหลดไฟล์ <code>weights/best.pt</code>
-            <a href="settings.html#train" style="text-decoration:underline;font-weight:600;margin-left:6px;">ไปหน้าเทรนโมเดล →</a>
+            เลือกได้ 2 วิธี: (1) ใส่ <strong>Gemini Vision API Key (ฟรี)</strong> เพื่อให้ AI จับภาพวิเคราะห์เองได้ทันทีว่าผ่านหรือมีตำหนิ หรือ (2) เทรนโมเดลจากภาพจริง 10 ภาพ
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+            <a href="settings.html#ai" class="btn btn-primary btn-sm">เปิดใช้งาน AI Vision อัตโนมัติ</a>
+            <a href="settings.html#train" class="btn btn-secondary btn-sm">เทรนโมเดล 10 ภาพ</a>
           </div>
         </div>
       </div>
