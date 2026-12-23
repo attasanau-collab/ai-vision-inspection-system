@@ -12,6 +12,27 @@ window.QCLayout = (() => {
   ];
 
   function mount(activeKey) {
+    // Inject matching Mobile Brand Header (shows on mobile, hidden on desktop where sidebar shows it)
+    const appShell = document.querySelector(".app-shell");
+    if (appShell && !document.getElementById("mobile-brand-bar")) {
+      const bar = document.createElement("div");
+      bar.id = "mobile-brand-bar";
+      bar.className = "mobile-brand-bar";
+      bar.innerHTML = `
+        <a href="index.html" class="mobile-brand-left">
+          <div class="mobile-brand-icon">
+            <i data-lucide="clipboard-check"></i>
+          </div>
+          <div>
+            <div class="mobile-brand-title">QC Inspection</div>
+            <div class="mobile-brand-sub">YOLO · OpenCV · Supabase</div>
+          </div>
+        </a>
+        <span id="mobile-brand-pill" class="badge badge-neutral">Checking...</span>
+      `;
+      appShell.insertBefore(bar, appShell.firstChild);
+    }
+
     const sidebar = document.getElementById("desktop-sidebar");
     if (sidebar) {
       sidebar.innerHTML = `
@@ -70,6 +91,17 @@ window.QCLayout = (() => {
     const mDot = document.getElementById("sb-model-dot");
     const mText = document.getElementById("sb-model-text");
     const headerPill = document.getElementById("header-status-pill");
+    const mobilePill = document.getElementById("mobile-brand-pill");
+    const syncPills = (cls, html) => {
+      if (headerPill) {
+        headerPill.className = cls;
+        headerPill.innerHTML = html;
+      }
+      if (mobilePill) {
+        mobilePill.className = cls;
+        mobilePill.innerHTML = html;
+      }
+    };
 
     if (QCApp.hasPythonBackend()) {
       try {
@@ -84,12 +116,12 @@ window.QCLayout = (() => {
               : `Model: 10-Img Ref (${st.reference_sample_count})`
             : "Model: Not Trained";
         }
-        if (headerPill) {
-          headerPill.className = `badge ${st.model_ready ? "badge-ok" : "badge-review"}`;
-          headerPill.innerHTML = `<span class="status-dot ${st.model_ready ? "online" : "warn"}"></span>${
+        syncPills(
+          `badge ${st.model_ready ? "badge-ok" : "badge-review"}`,
+          `<span class="status-dot ${st.model_ready ? "online" : "warn"}"></span>${
             st.model_ready ? "Model Ready" : "Model Not Ready"
-          }`;
-        }
+          }`
+        );
         return { mode: "python", ...st };
       } catch {
         // fall through to Supabase Cloud mode
@@ -108,12 +140,12 @@ window.QCLayout = (() => {
         ? `PatchCore AI (OK ${model.ok_count} / NG ${model.ng_count})`
         : "รอเทรน AI (ฟรี · ไม่ต้องลากกรอบ)";
     }
-    if (headerPill) {
-      headerPill.className = `badge ${localTrained ? "badge-ok" : "badge-review"}`;
-      headerPill.innerHTML = `<span class="status-dot ${localTrained ? "online" : "warn"}"></span>${
+    syncPills(
+      `badge ${localTrained ? "badge-ok" : "badge-review"}`,
+      `<span class="status-dot ${localTrained ? "online" : "warn"}"></span>${
         localTrained ? "AI Model Ready" : "Train AI (Free)"
-      }`;
-    }
+      }`
+    );
     return { mode: "supabase", model_ready: localTrained, model };
   }
 
