@@ -77,7 +77,8 @@
     document.getElementById("result-loading").classList.add("hidden");
     document.getElementById("result-content").classList.remove("hidden");
 
-    document.getElementById("res-code-subtitle").textContent = `${rec.inspection_code || ""} · ${QCApp.formatDateTime(rec.created_at)}`;
+    const subEl = document.getElementById("res-code-subtitle");
+    if (subEl) subEl.textContent = `${rec.inspection_code || ""} · ${QCApp.formatDateTime(rec.created_at)}`;
 
     const banner = document.getElementById("verdict-banner");
     banner.className = `verdict-banner ${rec.decision || "REVIEW"}`;

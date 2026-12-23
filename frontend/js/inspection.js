@@ -27,8 +27,9 @@
           QCApp.apiFetch("/api/products"),
         ]);
         usePythonBackend = true;
-        if (!status.model_ready) {
-          document.getElementById("inspect-model-warning").classList.remove("hidden");
+        const warnEl = document.getElementById("inspect-model-warning");
+        if (!status.model_ready && warnEl) {
+          warnEl.classList.remove("hidden");
         }
         savedProducts = prodRes.items || [];
         populateProducts(savedProducts);
@@ -45,10 +46,10 @@
       QCApp.cloudListProducts(),
     ]);
     const ready = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
-    if (!ready) {
-      document.getElementById("inspect-model-warning").classList.remove("hidden");
-    } else if (window.QCBrowserVision && window.QCBrowserVision.ensureMobileNet) {
-      // Pre-warm MobileNet v2 in background so inspection is instant!
+    const warnEl = document.getElementById("inspect-model-warning");
+    if (!ready && warnEl) {
+      warnEl.classList.remove("hidden");
+    } else if (ready && window.QCBrowserVision && window.QCBrowserVision.ensureMobileNet) {
       QCBrowserVision.ensureMobileNet();
     }
     savedProducts = prods || [];

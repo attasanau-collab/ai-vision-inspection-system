@@ -92,7 +92,8 @@
   }
 
   function renderList(items, total) {
-    document.getElementById("history-count-badge").textContent = `${total} Records`;
+    const badgeEl = document.getElementById("history-count-badge");
+    if (badgeEl) badgeEl.textContent = `${total} Records`;
     const list = document.getElementById("history-list");
     if (!items.length) {
       list.innerHTML = `<div class="form-hint" style="text-align:center;padding:30px 12px;">ไม่พบประวัติการตรวจสอบตามเงื่อนไขที่เลือก</div>`;

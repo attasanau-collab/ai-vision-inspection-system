@@ -16,34 +16,6 @@
     <aside class="desktop-sidebar" id="desktop-sidebar"></aside>
 
     <main class="main-area">
-      <header class="top-header">
-        <div>
-          <h1 class="page-title">Quality Overview</h1>
-          <p class="page-subtitle">ภาพรวมการตรวจสอบคุณภาพชิ้นงาน</p>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span id="header-status-pill" class="badge badge-neutral">Checking...</span>
-          <a href="inspection.html" class="btn btn-primary btn-sm">
-            <i data-lucide="camera"></i>
-            <span>Inspect</span>
-          </a>
-        </div>
-      </header>
-
-      <!-- Model / Backend Status Notice -->
-      <div id="model-alert" class="alert alert-warning hidden" style="margin-bottom:14px;">
-        <i data-lucide="alert-triangle"></i>
-        <div style="flex:1;">
-          <strong id="model-alert-title">ยังไม่มีโมเดลตรวจจับตำหนิที่พร้อมใช้งาน</strong>
-          <div id="model-alert-desc" style="margin-top:2px;">
-            กรุณาเทรนโมเดลอย่างน้อย 10 ภาพในหน้า Settings หรืออัปโหลดไฟล์ <code>weights/best.pt</code> ก่อนเริ่มตรวจสอบจริง
-          </div>
-          <div style="margin-top:8px;">
-            <a href="settings.html#train" class="btn btn-secondary btn-sm">ไปที่หน้าเทรนโมเดล (10 ภาพ)</a>
-          </div>
-        </div>
-      </div>
-
       <!-- Pass Rate Donut + Quick Summary (Clean Business QC Card) -->
       <div class="grid-2-desktop" style="margin-bottom:14px;">
         <section class="card">
