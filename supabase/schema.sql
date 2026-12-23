@@ -1,0 +1,127 @@
+-- ============================================================================
+-- Mobile Quality Inspection System — Supabase PostgreSQL Schema
+-- Run this SQL once in Supabase SQL Editor:
+-- https://supabase.com/dashboard/project/jjcatkhlwxvdnsrifkxp/sql/new
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.products (
+    id BIGSERIAL PRIMARY KEY,
+    product_id TEXT NOT NULL UNIQUE,
+    part_number TEXT NOT NULL DEFAULT '',
+    product_name TEXT NOT NULL,
+    material TEXT NOT NULL DEFAULT '',
+    work_order TEXT NOT NULL DEFAULT '',
+    standard_width_mm DOUBLE PRECISION,
+    standard_height_mm DOUBLE PRECISION,
+    tolerance_mm DOUBLE PRECISION DEFAULT 2.0,
+    pixels_per_mm DOUBLE PRECISION DEFAULT 0.0,
+    defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE,
+    notes TEXT DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.inspection_records (
+    id BIGSERIAL PRIMARY KEY,
+    inspection_code TEXT NOT NULL UNIQUE,
+    product_id TEXT NOT NULL DEFAULT '',
+    part_number TEXT NOT NULL DEFAULT '',
+    product_name TEXT NOT NULL DEFAULT '',
+    material TEXT NOT NULL DEFAULT '',
+    work_order TEXT NOT NULL DEFAULT '',
+    original_image_url TEXT NOT NULL DEFAULT '',
+    annotated_image_url TEXT NOT NULL DEFAULT '',
+    decision TEXT NOT NULL DEFAULT 'REVIEW',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    model_used TEXT NOT NULL DEFAULT '',
+    model_ready BOOLEAN NOT NULL DEFAULT FALSE,
+    defect_count INTEGER NOT NULL DEFAULT 0,
+    ok_region_count INTEGER NOT NULL DEFAULT 0,
+    avg_confidence DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    opencv_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    detections JSONB NOT NULL DEFAULT '[]'::jsonb,
+    measurement JSONB NOT NULL DEFAULT '{}'::jsonb,
+    verifications JSONB NOT NULL DEFAULT '[]'::jsonb,
+    processing_time_ms DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.system_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.training_samples (
+    id BIGSERIAL PRIMARY KEY,
+    product_id TEXT NOT NULL DEFAULT 'GENERAL',
+    sample_type TEXT NOT NULL DEFAULT 'NG',
+    image_name TEXT NOT NULL DEFAULT '',
+    annotations JSONB NOT NULL DEFAULT '[]'::jsonb,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Enable Row Level Security (RLS) so the Publishable Key works safely
+ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.inspection_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.system_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.training_samples ENABLE ROW LEVEL SECURITY;
+
+-- Policies for publishable key (anon / authenticated)
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'products' AND policyname = 'products_public_all') THEN
+        CREATE POLICY products_public_all ON public.products FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'inspection_records' AND policyname = 'inspection_records_public_all') THEN
+        CREATE POLICY inspection_records_public_all ON public.inspection_records FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'system_settings' AND policyname = 'system_settings_public_all') THEN
+        CREATE POLICY system_settings_public_all ON public.system_settings FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'training_samples' AND policyname = 'training_samples_public_all') THEN
+        CREATE POLICY training_samples_public_all ON public.training_samples FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+END $$;
+
+-- Helpful indexes for History filtering
+CREATE INDEX IF NOT EXISTS idx_inspection_records_created_at ON public.inspection_records (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inspection_records_decision ON public.inspection_records (decision);
+CREATE INDEX IF NOT EXISTS idx_inspection_records_product_id ON public.inspection_records (product_id);
+
+-- Idempotent column upgrades in case tables already existed from an earlier version
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS part_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS material TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS work_order TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS standard_width_mm DOUBLE PRECISION;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS standard_height_mm DOUBLE PRECISION;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS tolerance_mm DOUBLE PRECISION DEFAULT 2.0;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS pixels_per_mm DOUBLE PRECISION DEFAULT 0.0;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS inspection_code TEXT;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS part_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS product_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS material TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS work_order TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS original_image_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS annotated_image_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS decision TEXT NOT NULL DEFAULT 'REVIEW';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS decision_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS model_used TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS model_ready BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS defect_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS ok_region_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS avg_confidence DOUBLE PRECISION NOT NULL DEFAULT 0.0;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS opencv_summary JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS detections JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS measurement JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS verifications JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS processing_time_ms DOUBLE PRECISION NOT NULL DEFAULT 0.0;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_inspection_records_code ON public.inspection_records (inspection_code);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_products_product_id ON public.products (product_id);

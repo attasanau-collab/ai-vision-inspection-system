@@ -1,0 +1,535 @@
+"""
+10-Image Custom QC Model Training Service.
+Trains BOTH:
+  1. Scale-Invariant OpenCV Reference + Patch Feature Profile (weights/reference_profile.json)
+     -> Instant (<2s), works reliably with 10 photos even when phone camera distance varies!
+  2. Real Ultralytics YOLO Multi-Scale Augmented Model (weights/best.pt)
+     -> Augments the 10+ annotated images across multiple scales (0.7x - 1.3x), lighting, and flips
+        to specifically handle near/far handheld phone photography, then fine-tunes YOLO and saves weights/best.pt.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+
+from backend.database import (
+    TRAINING_DIR,
+    WEIGHTS_DIR,
+    get_connection,
+    utc_now_iso,
+)
+from .opencv_processor import REFERENCE_PROFILE_PATH, opencv_processor
+from .yolo_detector import yolo_detector
+
+logger = logging.getLogger(__name__)
+
+
+class TrainingService:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: Dict[str, Any] = {
+            "status": "idle",  # idle | running | completed | completed_reference_only | failed
+            "progress": 0,
+            "stage": "",
+            "message": "พร้อมสำหรับเทรนโมเดล (แนะนำอย่างน้อย 10 ภาพ)",
+            "started_at": None,
+            "finished_at": None,
+            "sample_count": 0,
+            "yolo_trained": False,
+            "reference_trained": False,
+            "classes": [],
+            "metrics": {},
+        }
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            state = dict(self._state)
+        conn = get_connection()
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM training_samples").fetchone()
+        conn.close()
+        state["sample_count"] = int(row["cnt"]) if row else 0
+        yolo_ready, _ = yolo_detector.is_model_ready("best.pt")
+        ref_ready, _ = opencv_processor.has_reference_profile()
+        state["yolo_ready"] = yolo_ready
+        state["reference_ready"] = ref_ready
+        return state
+
+    def _update(self, **kwargs: Any) -> None:
+        with self._lock:
+            self._state.update(kwargs)
+
+    def start_training(
+        self,
+        product_id: str = "GENERAL",
+        epochs: int = 25,
+        run_yolo: bool = True,
+        min_images: int = 10,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self._state["status"] == "running":
+                return {"started": False, "message": "กำลังเทรนโมเดลอยู่ในขณะนี้ กรุณารอสักครู่", "state": dict(self._state)}
+
+        conn = get_connection()
+        if product_id and product_id != "ALL":
+            rows = conn.execute(
+                "SELECT * FROM training_samples WHERE product_id = ? OR product_id = 'GENERAL' ORDER BY id ASC",
+                (product_id,),
+            ).fetchall()
+            if len(rows) == 0:
+                rows = conn.execute("SELECT * FROM training_samples ORDER BY id ASC").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM training_samples ORDER BY id ASC").fetchall()
+        conn.close()
+
+        samples = [dict(r) for r in rows]
+        if len(samples) < min_images:
+            return {
+                "started": False,
+                "message": f"ต้องมีภาพสำหรับเทรนอย่างน้อย {min_images} ภาพ (ปัจจุบันมี {len(samples)} ภาพ)",
+                "sample_count": len(samples),
+            }
+
+        self._update(
+            status="running",
+            progress=5,
+            stage="Preparing training data",
+            message=f"เริ่มต้นเทรนโมเดลจากภาพจริง {len(samples)} ภาพ...",
+            started_at=utc_now_iso(),
+            finished_at=None,
+            sample_count=len(samples),
+            yolo_trained=False,
+            reference_trained=False,
+            metrics={},
+        )
+
+        worker = threading.Thread(
+            target=self._run_training_pipeline,
+            args=(samples, product_id or "GENERAL", epochs, run_yolo),
+            daemon=True,
+        )
+        worker.start()
+
+        return {
+            "started": True,
+            "message": f"เริ่มเทรนโมเดลจาก {len(samples)} ภาพแล้ว",
+            "state": self.get_status(),
+        }
+
+    def _run_training_pipeline(
+        self,
+        samples: List[Dict[str, Any]],
+        product_id: str,
+        epochs: int,
+        run_yolo: bool,
+    ) -> None:
+        try:
+            t0 = time.time()
+            # --------------------------------------------------------------
+            # STAGE 1: Build Scale-Invariant OpenCV Reference + Patch Profile
+            # --------------------------------------------------------------
+            self._update(
+                progress=15,
+                stage="Building Scale-Invariant Reference Model",
+                message="กำลังสกัดจุดเด่นภาพ (SIFT/ORB & Patch Features) เพื่อรองรับการถ่ายใกล้-ไกลจากมือถือ...",
+            )
+            profile_info = self._build_reference_profile(samples, product_id)
+            self._update(
+                progress=35,
+                reference_trained=True,
+                classes=profile_info["classes"],
+                message=f"สร้างโมเดลอ้างอิง Scale-Invariant สำเร็จ ({profile_info['ok_templates']} ภาพ OK, {profile_info['defect_patches']} จุดตำหนิ)",
+            )
+
+            # --------------------------------------------------------------
+            # STAGE 2: Build Multi-Scale Augmented YOLO Dataset & Fine-Tune
+            # --------------------------------------------------------------
+            annotated_samples = [
+                s for s in samples if len(json.loads(s.get("annotations_json") or "[]")) > 0
+            ]
+            if not run_yolo or len(annotated_samples) < 2:
+                self._update(
+                    status="completed_reference_only",
+                    progress=100,
+                    stage="Completed (Reference CV Ready)",
+                    message=(
+                        "เทรนโมเดลอ้างอิง Scale-Invariant เสร็จสมบูรณ์พร้อมใช้งานจริง "
+                        "(หากต้องการเทรน YOLO เพิ่มเติม ให้วาดกรอบสี่เหลี่ยมบนภาพอย่างน้อย 2 ภาพ)"
+                    ),
+                    finished_at=utc_now_iso(),
+                    metrics={
+                        "elapsed_sec": round(time.time() - t0, 1),
+                        "ok_templates": profile_info["ok_templates"],
+                        "defect_patches": profile_info["defect_patches"],
+                        "ok_patches": profile_info["ok_patches"],
+                    },
+                )
+                return
+
+            self._update(
+                progress=45,
+                stage="Generating Multi-Scale YOLO Dataset",
+                message="กำลังสร้างชุดข้อมูล YOLO แบบ Multi-Scale (จำลองระยะถ่ายใกล้-ไกลและแสง)...",
+            )
+            dataset_yaml, class_names, total_aug = self._prepare_yolo_dataset(annotated_samples)
+            self._update(
+                progress=55,
+                stage="Training YOLO Model",
+                classes=class_names,
+                message=f"กำลังเทรน Ultralytics YOLO ({total_aug} ภาพจำลองหลายระยะ, {epochs} epochs)...",
+            )
+
+            yolo_ok, yolo_msg, yolo_metrics = self._train_yolo(dataset_yaml, epochs=epochs)
+            elapsed = round(time.time() - t0, 1)
+
+            if yolo_ok:
+                yolo_detector.invalidate_cache()
+                self._update(
+                    status="completed",
+                    progress=100,
+                    stage="Completed (YOLO + Scale-Invariant Ready)",
+                    message=f"เทรนโมเดลสำเร็จ! บันทึก weights/best.pt และ Reference Model เรียบร้อย ({elapsed}s)",
+                    finished_at=utc_now_iso(),
+                    yolo_trained=True,
+                    metrics={
+                        "elapsed_sec": elapsed,
+                        "augmented_images": total_aug,
+                        "classes": class_names,
+                        **yolo_metrics,
+                    },
+                )
+            else:
+                self._update(
+                    status="completed_reference_only",
+                    progress=100,
+                    stage="Reference Ready (YOLO Skipped)",
+                    message=f"โมเดล Scale-Invariant พร้อมใช้งานแล้ว (YOLO: {yolo_msg})",
+                    finished_at=utc_now_iso(),
+                    yolo_trained=False,
+                    metrics={
+                        "elapsed_sec": elapsed,
+                        "augmented_images": total_aug,
+                        "yolo_note": yolo_msg,
+                    },
+                )
+        except Exception as exc:
+            logger.exception("Training pipeline error")
+            self._update(
+                status="failed",
+                progress=0,
+                stage="Failed",
+                message=f"เกิดข้อผิดพลาดระหว่างการเทรน: {exc}",
+                finished_at=utc_now_iso(),
+            )
+
+    def _build_reference_profile(self, samples: List[Dict[str, Any]], product_id: str) -> Dict[str, Any]:
+        ok_templates = []
+        ok_prototypes = []
+        defect_prototypes = []
+        class_set = set()
+
+        for s in samples:
+            img_path = Path(s["image_path"])
+            if not img_path.exists():
+                continue
+            img = cv2.imread(str(img_path))
+            if img is None:
+                continue
+            h, w = img.shape[:2]
+            annos = json.loads(s.get("annotations_json") or "[]")
+            sample_type = str(s.get("sample_type", "NG")).upper()
+
+            sample_ok_boxes = []
+            for a in annos:
+                bbox = self._resolve_pixel_bbox(a, w, h)
+                if bbox is None:
+                    continue
+                x1, y1, x2, y2 = bbox
+                patch = img[y1:y2, x1:x2]
+                if patch.size == 0:
+                    continue
+                feat = opencv_processor.compute_patch_feature(patch)
+                status_tag = str(a.get("status_tag", "NOK")).upper()
+                label = str(a.get("class_name", "OK" if status_tag == "OK" else "Surface Defect")).strip()
+                class_set.add(label)
+
+                if status_tag == "OK" or label.lower() == "ok":
+                    ok_prototypes.append({"label": label or "OK", "feature": feat})
+                    sample_ok_boxes.append({"bbox": [x1, y1, x2, y2], "label": label or "OK"})
+                else:
+                    defect_prototypes.append({"label": label, "feature": feat})
+
+            if sample_type == "OK" or (len(sample_ok_boxes) > 0 and all(str(a.get("status_tag", "OK")).upper() == "OK" for a in annos)):
+                ok_templates.append({
+                    "sample_id": s["id"],
+                    "image_path": str(img_path),
+                    "width": w,
+                    "height": h,
+                    "ok_boxes": sample_ok_boxes,
+                })
+                # Also extract global OK feature if no explicit OK box drawn
+                if not sample_ok_boxes:
+                    ok_prototypes.append({
+                        "label": "OK",
+                        "feature": opencv_processor.compute_patch_feature(img),
+                    })
+
+        # Load existing profiles file and update target product profile
+        existing: Dict[str, Any] = {"profiles": {}}
+        if REFERENCE_PROFILE_PATH.exists():
+            try:
+                existing = json.loads(REFERENCE_PROFILE_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                existing = {"profiles": {}}
+
+        profile_entry = {
+            "product_id": product_id,
+            "updated_at": utc_now_iso(),
+            "sample_count": len(samples),
+            "classes": sorted(class_set),
+            "ok_templates": ok_templates,
+            "ok_prototypes": ok_prototypes,
+            "defect_prototypes": defect_prototypes,
+        }
+        existing.setdefault("profiles", {})[product_id] = profile_entry
+        if product_id != "GENERAL" and "GENERAL" not in existing["profiles"]:
+            existing["profiles"]["GENERAL"] = profile_entry
+
+        REFERENCE_PROFILE_PATH.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return {
+            "classes": sorted(class_set),
+            "ok_templates": len(ok_templates),
+            "ok_patches": len(ok_prototypes),
+            "defect_patches": len(defect_prototypes),
+        }
+
+    def _prepare_yolo_dataset(self, samples: List[Dict[str, Any]]):
+        ds_dir = TRAINING_DIR / "yolo_dataset"
+        if ds_dir.exists():
+            shutil.rmtree(ds_dir, ignore_errors=True)
+        for sub in ("images/train", "images/val", "labels/train", "labels/val"):
+            (ds_dir / sub).mkdir(parents=True, exist_ok=True)
+
+        # Build class list preserving OK + defect classes
+        class_names: List[str] = []
+        for s in samples:
+            for a in json.loads(s.get("annotations_json") or "[]"):
+                status_tag = str(a.get("status_tag", "NOK")).upper()
+                cname = str(a.get("class_name", "OK" if status_tag == "OK" else "Surface Defect")).strip()
+                if status_tag == "OK" and not cname.lower().startswith("ok"):
+                    cname = f"OK_{cname}" if cname else "OK"
+                if cname not in class_names:
+                    class_names.append(cname)
+
+        if not class_names:
+            class_names = ["OK", "Surface Defect"]
+        class_to_id = {c: idx for idx, c in enumerate(class_names)}
+
+        total_written = 0
+        for idx, s in enumerate(samples):
+            img_path = Path(s["image_path"])
+            if not img_path.exists():
+                continue
+            img = cv2.imread(str(img_path))
+            if img is None:
+                continue
+            h, w = img.shape[:2]
+            annos = json.loads(s.get("annotations_json") or "[]")
+            boxes = []
+            for a in annos:
+                bbox = self._resolve_pixel_bbox(a, w, h)
+                if bbox is None:
+                    continue
+                status_tag = str(a.get("status_tag", "NOK")).upper()
+                cname = str(a.get("class_name", "OK" if status_tag == "OK" else "Surface Defect")).strip()
+                if status_tag == "OK" and not cname.lower().startswith("ok"):
+                    cname = f"OK_{cname}" if cname else "OK"
+                boxes.append((class_to_id[cname], bbox))
+
+            if not boxes:
+                continue
+
+            # Split ~80% train / ~20% val (at least 1 val)
+            is_val = (idx % 5 == 0)
+            split = "val" if is_val else "train"
+
+            # Always write original
+            self._write_yolo_sample(ds_dir, split, f"s{s['id']}_orig", img, boxes)
+            total_written += 1
+
+            # Also write into train with multi-scale + lighting + flip augmentations
+            # so mobile photos taken closer/farther work accurately!
+            aug_variants = self._augment_multiscale(img, boxes)
+            for aug_name, aug_img, aug_boxes in aug_variants:
+                self._write_yolo_sample(ds_dir, "train", f"s{s['id']}_{aug_name}", aug_img, aug_boxes)
+                total_written += 1
+
+        yaml_content = (
+            f"path: {ds_dir.as_posix()}\n"
+            f"train: images/train\n"
+            f"val: images/val\n"
+            f"names:\n"
+            + "".join(f"  {i}: {name}\n" for i, name in enumerate(class_names))
+        )
+        yaml_path = ds_dir / "dataset.yaml"
+        yaml_path.write_text(yaml_content, encoding="utf-8")
+        return yaml_path, class_names, total_written
+
+    @staticmethod
+    def _augment_multiscale(img: np.ndarray, boxes: List[tuple]):
+        """Generate multi-scale (near/far simulation), horizontal flip, and brightness variants."""
+        h, w = img.shape[:2]
+        variants = []
+
+        # 1. Horizontal Flip
+        flipped = cv2.flip(img, 1)
+        f_boxes = [(cid, [w - b[2], b[1], w - b[0], b[3]]) for cid, b in boxes]
+        variants.append(("hflip", flipped, f_boxes))
+
+        # 2. Zoom-Out / Far Phone Simulation (scale 0.72 centered on canvas)
+        for scale_label, sc in (("far72", 0.72), ("far85", 0.85)):
+            nh, nw = max(32, int(h * sc)), max(32, int(w * sc))
+            resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+            bg_val = int(np.median(img))
+            canvas = np.full((h, w, 3), bg_val, dtype=np.uint8)
+            ox, oy = (w - nw) // 2, (h - nh) // 2
+            canvas[oy : oy + nh, ox : ox + nw] = resized
+            s_boxes = [
+                (cid, [int(b[0] * sc + ox), int(b[1] * sc + oy), int(b[2] * sc + ox), int(b[3] * sc + oy)])
+                for cid, b in boxes
+            ]
+            variants.append((scale_label, canvas, s_boxes))
+
+        # 3. Zoom-In / Close Phone Simulation (crop 82% around center if all boxes stay valid)
+        cx1, cy1 = int(w * 0.09), int(h * 0.09)
+        cx2, cy2 = int(w * 0.91), int(h * 0.91)
+        cw, ch = cx2 - cx1, cy2 - cy1
+        cropped = cv2.resize(img[cy1:cy2, cx1:cx2], (w, h), interpolation=cv2.INTER_LINEAR)
+        sx, sy = w / float(cw), h / float(ch)
+        c_boxes = []
+        for cid, b in boxes:
+            nx1 = int(np.clip((b[0] - cx1) * sx, 0, w - 1))
+            ny1 = int(np.clip((b[1] - cy1) * sy, 0, h - 1))
+            nx2 = int(np.clip((b[2] - cx1) * sx, 0, w - 1))
+            ny2 = int(np.clip((b[3] - cy1) * sy, 0, h - 1))
+            if (nx2 - nx1) >= 8 and (ny2 - ny1) >= 8:
+                c_boxes.append((cid, [nx1, ny1, nx2, ny2]))
+        if c_boxes:
+            variants.append(("near122", cropped, c_boxes))
+
+        # 4. Brightness/Contrast Shift (factory lighting variations)
+        bright = cv2.convertScaleAbs(img, alpha=1.12, beta=14)
+        dark = cv2.convertScaleAbs(img, alpha=0.88, beta=-12)
+        variants.append(("bright", bright, boxes))
+        variants.append(("dark", dark, boxes))
+
+        return variants
+
+    @staticmethod
+    def _write_yolo_sample(ds_dir: Path, split: str, stem: str, img: np.ndarray, boxes: List[tuple]) -> None:
+        h, w = img.shape[:2]
+        img_out = ds_dir / "images" / split / f"{stem}.jpg"
+        lbl_out = ds_dir / "labels" / split / f"{stem}.txt"
+        cv2.imwrite(str(img_out), img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+        lines = []
+        for cid, (x1, y1, x2, y2) in boxes:
+            xc = np.clip(((x1 + x2) / 2.0) / float(w), 0.0, 1.0)
+            yc = np.clip(((y1 + y2) / 2.0) / float(h), 0.0, 1.0)
+            bw = np.clip((x2 - x1) / float(w), 0.005, 1.0)
+            bh = np.clip((y2 - y1) / float(h), 0.005, 1.0)
+            lines.append(f"{cid} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
+        lbl_out.write_text("\n".join(lines), encoding="utf-8")
+
+    def _train_yolo(self, dataset_yaml: Path, epochs: int = 25):
+        try:
+            from ultralytics import YOLO
+        except Exception as exc:
+            return False, f"Ultralytics not installed: {exc}", {}
+
+        # Choose base weight: local pretrained if available, else download yolo11n.pt or yolov8n.pt
+        base_weight = None
+        for cand in ("yolo11n.pt", "yolov8n.pt"):
+            if (WEIGHTS_DIR / cand).exists():
+                base_weight = str(WEIGHTS_DIR / cand)
+                break
+        if base_weight is None:
+            base_weight = "yolo11n.pt"
+
+        try:
+            model = YOLO(base_weight)
+            project_dir = TRAINING_DIR / "runs"
+
+            def _on_epoch_end(trainer):
+                ep = int(getattr(trainer, "epoch", 0)) + 1
+                tot = max(1, int(getattr(trainer, "epochs", epochs)))
+                pct = 55 + int((ep / float(tot)) * 40)
+                self._update(
+                    progress=min(95, pct),
+                    stage=f"Training YOLO Epoch {ep}/{tot}",
+                    message=f"กำลังเทรน YOLO รอบที่ {ep}/{tot}...",
+                )
+
+            model.add_callback("on_fit_epoch_end", _on_epoch_end)
+
+            results = model.train(
+                data=str(dataset_yaml),
+                epochs=max(5, min(epochs, 100)),
+                imgsz=416,
+                batch=4,
+                patience=10,
+                project=str(project_dir),
+                name="qc_custom",
+                exist_ok=True,
+                verbose=False,
+                plots=False,
+                workers=0,
+            )
+
+            best_src = project_dir / "qc_custom" / "weights" / "best.pt"
+            if not best_src.exists():
+                best_src = project_dir / "qc_custom" / "weights" / "last.pt"
+            if best_src.exists():
+                shutil.copy2(str(best_src), str(WEIGHTS_DIR / "best.pt"))
+                metrics = {}
+                if hasattr(results, "results_dict") and isinstance(results.results_dict, dict):
+                    for k, v in results.results_dict.items():
+                        try:
+                            metrics[str(k)] = round(float(v), 4)
+                        except Exception:
+                            pass
+                return True, "YOLO weights saved to weights/best.pt", metrics
+            return False, "Training finished but best.pt was not generated.", {}
+        except Exception as exc:
+            logger.warning("YOLO fine-tuning failed: %s", exc)
+            return False, str(exc), {}
+
+    @staticmethod
+    def _resolve_pixel_bbox(anno: Dict[str, Any], w: int, h: int) -> Optional[List[int]]:
+        bbox = anno.get("bbox")
+        if not bbox or len(bbox) != 4:
+            return None
+        x1, y1, x2, y2 = [float(v) for v in bbox]
+        # Normalized 0..1 coordinates support
+        if max(x1, y1, x2, y2) <= 1.05:
+            x1, x2 = x1 * w, x2 * w
+            y1, y2 = y1 * h, y2 * h
+        x1_i = int(np.clip(min(x1, x2), 0, w - 1))
+        y1_i = int(np.clip(min(y1, y2), 0, h - 1))
+        x2_i = int(np.clip(max(x1, x2), 0, w - 1))
+        y2_i = int(np.clip(max(y1, y2), 0, h - 1))
+        if (x2_i - x1_i) < 6 or (y2_i - y1_i) < 6:
+            return None
+        return [x1_i, y1_i, x2_i, y2_i]
+
+
+training_service = TrainingService()

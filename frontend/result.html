@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Inspection Result — Mobile Quality Inspection</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="desktop-sidebar" id="desktop-sidebar"></aside>
+
+    <main class="main-area">
+      <header class="top-header">
+        <div>
+          <h1 class="page-title">Inspection Result</h1>
+          <p class="page-subtitle" id="res-code-subtitle">กำลังโหลดรายละเอียดการตรวจสอบ...</p>
+        </div>
+        <a href="history.html" class="btn btn-secondary btn-sm">
+          <i data-lucide="arrow-left"></i>
+          <span>History</span>
+        </a>
+      </header>
+
+      <div id="result-loading" class="card" style="text-align:center;padding:36px;">
+        <div class="spinner spinner-dark" style="margin:0 auto 10px;"></div>
+        <div class="form-hint">กำลังโหลดผลการตรวจสอบ...</div>
+      </div>
+
+      <div id="result-error" class="alert alert-danger hidden"></div>
+
+      <div id="result-content" class="hidden stack-16">
+        <!-- Final Verdict Banner -->
+        <div id="verdict-banner" class="verdict-banner REVIEW">
+          <div>
+            <div style="font-size:12px;font-weight:700;opacity:0.8;">INSPECTION RESULT</div>
+            <div class="verdict-code" id="res-decision">REVIEW</div>
+            <div id="res-reason" style="font-size:13px;margin-top:6px;"></div>
+          </div>
+          <div style="text-align:right;">
+            <div id="res-product-badge" class="badge badge-neutral" style="margin-bottom:6px;">-</div>
+            <div style="font-size:12px;opacity:0.8;" id="res-date">-</div>
+          </div>
+        </div>
+
+        <!-- Action Buttons Bar -->
+        <div class="grid-4">
+          <a href="inspection.html" class="btn btn-primary btn-sm">
+            <i data-lucide="camera"></i>
+            <span>ตรวจสอบอีกครั้ง</span>
+          </a>
+          <button type="button" id="btn-sync-supabase" class="btn btn-secondary btn-sm">
+            <i data-lucide="cloud-upload"></i>
+            <span>บันทึก / Sync</span>
+          </button>
+          <a href="history.html" class="btn btn-secondary btn-sm">
+            <i data-lucide="history"></i>
+            <span>ดูประวัติ</span>
+          </a>
+          <button type="button" id="btn-export-pdf" class="btn btn-secondary btn-sm">
+            <i data-lucide="file-down"></i>
+            <span>ส่งออก PDF</span>
+          </button>
+        </div>
+
+        <!-- Evidence Image + Product Details -->
+        <div class="grid-2-desktop">
+          <section class="card">
+            <div class="card-header">
+              <h2 class="card-title"><i data-lucide="scan"></i> Inspection Image (OK / NOK)</h2>
+              <span id="res-model-tag" class="badge badge-neutral">-</span>
+            </div>
+
+            <div class="tabs-bar" style="margin-bottom:10px;">
+              <button type="button" class="tab-btn active" id="btn-view-annotated">กรอบตรวจจับ (OK / NOK)</button>
+              <button type="button" class="tab-btn" id="btn-view-original">ภาพต้นฉบับ</button>
+            </div>
+
+            <div class="camera-stage" style="background:#0f172a;">
+              <img id="res-img-annotated" alt="Annotated Result" />
+              <img id="res-img-original" class="hidden" alt="Original Image" />
+            </div>
+
+            <div id="res-multi-angles" class="thumb-strip hidden"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2 class="card-title"><i data-lucide="clipboard-list"></i> Summary & Defects</h2>
+            </div>
+
+            <div class="kv-grid" style="margin-bottom:14px;">
+              <div class="kv-item">
+                <div class="kv-k">Product ID</div>
+                <div class="kv-v" id="meta-product-id">-</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-k">Part Number</div>
+                <div class="kv-v" id="meta-part-number">-</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-k">Product Name</div>
+                <div class="kv-v" id="meta-product-name">-</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-k">Material / Work Order</div>
+                <div class="kv-v" id="meta-mat-wo">-</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-k">AI Confidence (Avg)</div>
+                <div class="kv-v tabular" id="meta-conf">-</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-k">OK Zones / NOK Defects</div>
+                <div class="kv-v tabular" id="meta-counts">-</div>
+              </div>
+            </div>
+
+            <div style="font-size:13px;font-weight:700;margin-bottom:8px;color:var(--text-secondary);">Detected Regions & Defects</div>
+            <div id="res-detections-list" class="stack-12"></div>
+          </section>
+        </div>
+
+        <!-- OpenCV Analysis & Metrology -->
+        <div class="grid-2-desktop">
+          <section class="card">
+            <div class="card-header">
+              <h2 class="card-title"><i data-lucide="cpu"></i> OpenCV Image Analysis</h2>
+            </div>
+            <div class="kv-grid" id="res-opencv-grid"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2 class="card-title"><i data-lucide="ruler"></i> Metrology & Tolerance</h2>
+              <span id="res-metrology-badge" class="badge badge-neutral">-</span>
+            </div>
+            <p id="res-metrology-summary" class="form-hint" style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);"></p>
+            <div class="kv-grid" id="res-metrology-grid"></div>
+          </section>
+        </div>
+
+        <!-- 10-Point Verification Checklist -->
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="shield-check"></i> 10-Point Inspection Verification</h2>
+            <span id="res-verify-summary" class="badge badge-blue">10 Checks</span>
+          </div>
+          <div id="res-verifications-list"></div>
+        </section>
+      </div>
+    </main>
+
+    <nav class="mobile-bottom-nav" id="mobile-bottom-nav"></nav>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/layout.js"></script>
+  <script src="js/result.js"></script>
+</body>
+</html>

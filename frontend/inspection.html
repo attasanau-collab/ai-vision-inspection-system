@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Inspect Part — Mobile Quality Inspection</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="desktop-sidebar" id="desktop-sidebar"></aside>
+
+    <main class="main-area">
+      <header class="top-header">
+        <div>
+          <h1 class="page-title">Part Inspection</h1>
+          <p class="page-subtitle">ถ่ายภาพชิ้นงานด้วยกล้องมือถือเพื่อตรวจหาจุดเสียและจุดปกติ</p>
+        </div>
+        <span id="header-status-pill" class="badge badge-neutral">Checking...</span>
+      </header>
+
+      <!-- Model not ready warning -->
+      <div id="inspect-model-warning" class="alert alert-warning hidden" style="margin-bottom:14px;">
+        <i data-lucide="alert-triangle"></i>
+        <div>
+          <strong>โมเดลตรวจจับตำหนิยังไม่พร้อมใช้งาน</strong>
+          <div style="margin-top:2px;">
+            ระบบจะวิเคราะห์ OpenCV ได้ แต่จะไม่ตัดสิน OK จนกว่าจะเทรนโมเดล 10 ภาพ หรืออัปโหลดไฟล์ <code>weights/best.pt</code>
+            <a href="settings.html#train" style="text-decoration:underline;font-weight:600;margin-left:6px;">ไปหน้าเทรนโมเดล →</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2-desktop">
+        <!-- LEFT / TOP: STEP 1 Camera & Photo Capture -->
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="camera"></i> 1. Camera Image Acquisition</h2>
+            <span id="camera-state-badge" class="badge badge-neutral">Standby</span>
+          </div>
+
+          <div class="camera-stage" id="camera-stage">
+            <video id="camera-video" class="hidden" playsinline autoplay muted></video>
+            <img id="preview-image" class="hidden" alt="Captured part preview" />
+            <div class="camera-guide-frame hidden" id="camera-guide"></div>
+            <div class="camera-placeholder" id="camera-placeholder">
+              <i data-lucide="camera" style="width:36px;height:36px;opacity:0.75;"></i>
+              <div style="font-weight:600;font-size:14px;">เปิดกล้องหลังมือถือ หรือเลือกภาพจาก Gallery</div>
+              <div style="font-size:12px;opacity:0.75;">รองรับการถ่ายใกล้-ไกล (Scale-Invariant Defect Check)</div>
+            </div>
+          </div>
+
+          <!-- Camera error alert (HTTPS / permission / no camera) -->
+          <div id="camera-error-box" class="alert alert-danger hidden" style="margin-top:10px;">
+            <i data-lucide="camera-off"></i>
+            <div id="camera-error-text"></div>
+          </div>
+
+          <!-- Primary Camera Controls -->
+          <div class="grid-2" style="margin-top:12px;">
+            <button type="button" id="btn-open-camera" class="btn btn-primary">
+              <i data-lucide="video"></i>
+              <span>เปิดกล้องหลัง</span>
+            </button>
+            <button type="button" id="btn-capture" class="btn btn-ok hidden">
+              <i data-lucide="aperture"></i>
+              <span>ถ่ายภาพชิ้นงาน</span>
+            </button>
+            <label class="btn btn-secondary" style="cursor:pointer;">
+              <i data-lucide="image"></i>
+              <span>เลือกจาก Gallery</span>
+              <input type="file" id="gallery-input" accept="image/*" class="hidden" />
+            </label>
+          </div>
+
+          <!-- Native mobile camera fallback + retake + multi-angle -->
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+            <label class="btn btn-secondary btn-sm" style="cursor:pointer;flex:1;">
+              <i data-lucide="smartphone"></i>
+              <span>กล้องมือถือ (Native)</span>
+              <input type="file" id="native-camera-input" accept="image/*" capture="environment" class="hidden" />
+            </label>
+            <label class="btn btn-secondary btn-sm" style="cursor:pointer;flex:1;">
+              <i data-lucide="layers"></i>
+              <span>เพิ่มมุมภาพ (Multi-angle)</span>
+              <input type="file" id="multi-angle-input" accept="image/*" multiple class="hidden" />
+            </label>
+            <button type="button" id="btn-retake" class="btn btn-danger-outline btn-sm hidden">
+              <i data-lucide="rotate-ccw"></i>
+              <span>ถ่ายใหม่</span>
+            </button>
+          </div>
+
+          <div id="multi-angle-strip" class="thumb-strip hidden"></div>
+        </section>
+
+        <!-- RIGHT / BOTTOM: STEP 2 Product Identification + Start Inspection -->
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="package"></i> 2. Product Identification</h2>
+          </div>
+
+          <div class="stack-12">
+            <div class="form-group">
+              <label class="form-label" for="product-select">เลือกจากมาตรฐานที่บันทึกไว้</label>
+              <select id="product-select" class="form-select">
+                <option value="">-- กรอกข้อมูลเอง / ชิ้นงานทั่วไป --</option>
+              </select>
+            </div>
+
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label" for="input-product-id">Product ID *</label>
+                <input id="input-product-id" class="form-input" type="text" placeholder="เช่น PD-001" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="input-part-number">Part Number</label>
+                <input id="input-part-number" class="form-input" type="text" placeholder="เช่น PN-8821" />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="input-product-name">Product Name</label>
+              <input id="input-product-name" class="form-input" type="text" placeholder="เช่น ฝาครอบอลูมิเนียม / เกลียวน็อต" />
+            </div>
+
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label" for="input-material">Material</label>
+                <input id="input-material" class="form-input" type="text" placeholder="เช่น Aluminum, ABS" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="input-work-order">Work Order</label>
+                <input id="input-work-order" class="form-input" type="text" placeholder="เช่น WO-2026-01" />
+              </div>
+            </div>
+
+            <label class="switch-row" style="cursor:pointer;">
+              <div>
+                <div style="font-size:13px;font-weight:600;color:var(--text-primary);">โหมดตรวจจุดเสียเฉพาะตำแหน่ง (Defect-Only)</div>
+                <div class="form-hint">แนะนำสำหรับกล้องมือถือที่ถ่ายใกล้-ไกลไม่เท่ากัน (ไม่นำขนาดพิกเซลมาตัดสิน)</div>
+              </div>
+              <input type="checkbox" id="toggle-defect-only" checked />
+            </label>
+
+            <button type="button" id="btn-run-inspection" class="btn btn-primary btn-block" style="min-height:48px;font-size:15px;">
+              <i data-lucide="scan-search"></i>
+              <span>เริ่มตรวจสอบชิ้นงาน (Start Inspection)</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <!-- STEP 3-5 Immediate Inline Result Card -->
+      <section id="inline-result-section" class="card hidden" style="margin-top:16px;">
+        <div class="card-header">
+          <h2 class="card-title"><i data-lucide="clipboard-check"></i> ผลการตรวจสอบ (Inspection Output)</h2>
+          <a id="btn-view-full-report" href="#" class="btn btn-primary btn-sm">ดูรายงานละเอียด + 10 ข้อ</a>
+        </div>
+
+        <div id="inline-verdict-banner" class="verdict-banner REVIEW" style="margin-bottom:14px;">
+          <div>
+            <div style="font-size:12px;font-weight:600;opacity:0.8;">FINAL DECISION</div>
+            <div class="verdict-code" id="inline-decision">REVIEW</div>
+            <div id="inline-reason" style="font-size:13px;margin-top:4px;"></div>
+          </div>
+          <div style="text-align:right;">
+            <div style="font-size:12px;opacity:0.8;">Defects Found</div>
+            <div class="tabular" style="font-size:26px;font-weight:800;" id="inline-defect-count">0</div>
+          </div>
+        </div>
+
+        <!-- Original vs Bounding Box Annotated Toggle -->
+        <div class="tabs-bar" style="margin-bottom:10px;">
+          <button type="button" class="tab-btn active" id="tab-show-annotated">ภาพผลตรวจ (กรอบ OK / NOK)</button>
+          <button type="button" class="tab-btn" id="tab-show-original">ภาพต้นฉบับ (Original)</button>
+        </div>
+
+        <div class="camera-stage" style="background:#0f172a;margin-bottom:14px;">
+          <img id="result-annotated-img" alt="Annotated inspection result" />
+          <img id="result-original-img" class="hidden" alt="Original image" />
+        </div>
+
+        <div class="kv-grid" style="margin-bottom:12px;">
+          <div class="kv-item">
+            <div class="kv-k">Confidence (AVG)</div>
+            <div class="kv-v tabular" id="inline-confidence">-</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-k">OK Zones / NOK Defects</div>
+            <div class="kv-v tabular" id="inline-ok-nok">-</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-k">OpenCV Surface Regions</div>
+            <div class="kv-v tabular" id="inline-cv-regions">-</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-k">Processing Time</div>
+            <div class="kv-v tabular" id="inline-time">-</div>
+          </div>
+        </div>
+
+        <div id="inline-defects-list" class="stack-12"></div>
+      </section>
+    </main>
+
+    <nav class="mobile-bottom-nav" id="mobile-bottom-nav"></nav>
+  </div>
+
+  <canvas id="capture-canvas" class="hidden"></canvas>
+
+  <script src="js/config.js"></script>
+  <script src="js/layout.js"></script>
+  <script src="js/inspection.js"></script>
+</body>
+</html>

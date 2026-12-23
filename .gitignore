@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+*.db
+*.sqlite
+*.sqlite3
+
+# Runtime uploaded/generated media & large model weights
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/results/*
+!backend/results/.gitkeep
+backend/training_data/*
+!backend/training_data/.gitkeep
+weights/*.pt
+weights/*.json
+!weights/.gitkeep
+
+.DS_Store
+Thumbs.db

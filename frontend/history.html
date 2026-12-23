@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>History — Mobile Quality Inspection</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="desktop-sidebar" id="desktop-sidebar"></aside>
+
+    <main class="main-area">
+      <header class="top-header">
+        <div>
+          <h1 class="page-title">Inspection History</h1>
+          <p class="page-subtitle">ประวัติการตรวจสอบชิ้นงานทั้งหมด ค้นหาและกรองตามสถานะ</p>
+        </div>
+        <span id="history-count-badge" class="badge badge-blue">0 Records</span>
+      </header>
+
+      <!-- Filters Card -->
+      <section class="card" style="margin-bottom:14px;">
+        <div class="stack-12">
+          <div class="filter-chips" id="decision-chips">
+            <button type="button" class="chip active" data-val="">ทั้งหมด (All)</button>
+            <button type="button" class="chip" data-val="OK">OK</button>
+            <button type="button" class="chip" data-val="NG">NG</button>
+            <button type="button" class="chip" data-val="REVIEW">REVIEW</button>
+          </div>
+
+          <div class="grid-2-desktop" style="display:grid;gap:10px;">
+            <div class="form-group">
+              <label class="form-label" for="filter-search">ค้นหา Product ID / Inspection ID</label>
+              <input id="filter-search" class="form-input" type="search" placeholder="เช่น PD-001 หรือ INS-2026..." />
+            </div>
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label" for="filter-date-from">ตั้งแต่วันที่</label>
+                <input id="filter-date-from" class="form-input" type="date" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="filter-date-to">ถึงวันที่</label>
+                <input id="filter-date-to" class="form-input" type="date" />
+              </div>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button type="button" id="btn-reset-filters" class="btn btn-secondary btn-sm">ล้างตัวกรอง</button>
+            <button type="button" id="btn-apply-filters" class="btn btn-primary btn-sm">
+              <i data-lucide="search"></i>
+              <span>ค้นหา</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- History List -->
+      <section class="card">
+        <div id="history-list" class="stack-12">
+          <div class="form-hint" style="text-align:center;padding:24px;">กำลังโหลดประวัติการตรวจสอบ...</div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="mobile-bottom-nav" id="mobile-bottom-nav"></nav>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/layout.js"></script>
+  <script src="js/history.js"></script>
+</body>
+</html>

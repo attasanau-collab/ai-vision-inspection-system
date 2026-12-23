@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Dashboard — Mobile Quality Inspection</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="desktop-sidebar" id="desktop-sidebar"></aside>
+
+    <main class="main-area">
+      <header class="top-header">
+        <div>
+          <h1 class="page-title">Quality Overview</h1>
+          <p class="page-subtitle">ภาพรวมการตรวจสอบคุณภาพชิ้นงาน</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span id="header-status-pill" class="badge badge-neutral">Checking...</span>
+          <a href="inspection.html" class="btn btn-primary btn-sm">
+            <i data-lucide="camera"></i>
+            <span>Inspect</span>
+          </a>
+        </div>
+      </header>
+
+      <!-- Model / Backend Status Notice -->
+      <div id="model-alert" class="alert alert-warning hidden" style="margin-bottom:14px;">
+        <i data-lucide="alert-triangle"></i>
+        <div style="flex:1;">
+          <strong id="model-alert-title">ยังไม่มีโมเดลตรวจจับตำหนิที่พร้อมใช้งาน</strong>
+          <div id="model-alert-desc" style="margin-top:2px;">
+            กรุณาเทรนโมเดลอย่างน้อย 10 ภาพในหน้า Settings หรืออัปโหลดไฟล์ <code>weights/best.pt</code> ก่อนเริ่มตรวจสอบจริง
+          </div>
+          <div style="margin-top:8px;">
+            <a href="settings.html#train" class="btn btn-secondary btn-sm">ไปที่หน้าเทรนโมเดล (10 ภาพ)</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pass Rate Donut + Quick Summary (Clean Business QC Card) -->
+      <div class="grid-2-desktop" style="margin-bottom:14px;">
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="pie-chart"></i> Pass Rate · อัตราการผ่านมาตรฐาน</h2>
+            <span id="data-source-badge" class="badge badge-blue">Live DB</span>
+          </div>
+          <div class="stat-ring-row">
+            <div class="ring-wrap">
+              <canvas id="passRateChart"></canvas>
+              <div class="ring-center">
+                <div class="ring-pct" id="pass-rate-text">0%</div>
+                <div class="ring-label">OK Rate</div>
+              </div>
+            </div>
+            <div style="flex:1;display:flex;flex-direction:column;gap:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;">
+                <span style="color:var(--text-secondary);display:flex;align-items:center;gap:6px;">
+                  <span class="status-dot online"></span>OK (ผ่านมาตรฐาน)
+                </span>
+                <strong class="tabular" id="ring-ok-count">0</strong>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;">
+                <span style="color:var(--text-secondary);display:flex;align-items:center;gap:6px;">
+                  <span class="status-dot offline"></span>NG (พบตำหนิ)
+                </span>
+                <strong class="tabular" id="ring-ng-count">0</strong>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;">
+                <span style="color:var(--text-secondary);display:flex;align-items:center;gap:6px;">
+                  <span class="status-dot warn"></span>REVIEW (รอตรวจซ้ำ)
+                </span>
+                <strong class="tabular" id="ring-review-count">0</strong>
+              </div>
+              <div style="border-top:1px solid var(--border);padding-top:8px;display:flex;justify-content:space-between;font-size:13px;">
+                <span style="color:var(--text-muted);">ตรวจสอบทั้งหมด</span>
+                <strong class="tabular" id="ring-total-count">0 ชิ้น</strong>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4 KPI Cards -->
+        <section class="grid-2" style="align-content:stretch;">
+          <div class="kpi-card">
+            <span class="kpi-label">Total Inspected</span>
+            <span class="kpi-value" id="kpi-total">0</span>
+            <span class="form-hint">จำนวนที่ตรวจทั้งหมด</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">OK · Passed</span>
+            <span class="kpi-value ok" id="kpi-ok">0</span>
+            <span class="form-hint">ผ่านเกณฑ์ QA</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">NG · Rejected</span>
+            <span class="kpi-value ng" id="kpi-ng">0</span>
+            <span class="form-hint">พบตำหนิยืนยัน</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">REVIEW · Pending</span>
+            <span class="kpi-value review" id="kpi-review">0</span>
+            <span class="form-hint">ต้องตรวจสอบเพิ่มเติม</span>
+          </div>
+        </section>
+      </div>
+
+      <!-- Charts Row -->
+      <div class="grid-2-desktop" style="margin-bottom:14px;">
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="bar-chart-3"></i> Inspection Trend (7 Days)</h2>
+          </div>
+          <div style="height:210px;position:relative;">
+            <canvas id="trendChart"></canvas>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="alert-circle"></i> Detected Defect Types</h2>
+          </div>
+          <div style="height:210px;position:relative;">
+            <canvas id="defectChart"></canvas>
+          </div>
+        </section>
+      </div>
+
+      <!-- Recent Inspections -->
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title"><i data-lucide="clipboard-list"></i> Recent Inspections · ประวัติล่าสุด</h2>
+          <a href="history.html" class="btn btn-secondary btn-sm">ดูทั้งหมด</a>
+        </div>
+        <div id="recent-list" class="stack-12">
+          <div class="form-hint" style="text-align:center;padding:24px 0;">กำลังโหลดข้อมูล...</div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="mobile-bottom-nav" id="mobile-bottom-nav"></nav>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/layout.js"></script>
+  <script src="js/dashboard.js"></script>
+</body>
+</html>

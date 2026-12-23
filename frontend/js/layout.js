@@ -1,0 +1,104 @@
+/**
+ * Shared Navigation Shell (Mobile Bottom Nav + Desktop Sidebar) + Live System Status Pill.
+ */
+
+window.QCLayout = (() => {
+  const NAV_ITEMS = [
+    { key: "home", label: "Home", labelTh: "หน้าหลัก", href: "index.html", icon: "layout-dashboard" },
+    { key: "inspect", label: "Inspect", labelTh: "ตรวจสอบ", href: "inspection.html", icon: "camera" },
+    { key: "history", label: "History", labelTh: "ประวัติ", href: "history.html", icon: "history" },
+    { key: "settings", label: "Settings", labelTh: "ตั้งค่า", href: "settings.html", icon: "settings" },
+  ];
+
+  function mount(activeKey) {
+    const sidebar = document.getElementById("desktop-sidebar");
+    if (sidebar) {
+      sidebar.innerHTML = `
+        <div class="sidebar-brand">
+          <div class="sidebar-brand-icon">
+            <i data-lucide="clipboard-check"></i>
+          </div>
+          <div>
+            <div class="sidebar-brand-title">QC Inspection</div>
+            <div class="sidebar-brand-sub">YOLO + OpenCV System</div>
+          </div>
+        </div>
+        <nav class="sidebar-nav">
+          ${NAV_ITEMS.map(
+            (n) => `
+            <a href="${n.href}" class="${n.key === activeKey ? "active" : ""}">
+              <i data-lucide="${n.icon}"></i>
+              <span>${n.label} <small style="opacity:0.65;font-weight:400;">· ${n.labelTh}</small></span>
+            </a>`
+          ).join("")}
+        </nav>
+        <div class="sidebar-footer" id="sidebar-status-box">
+          <div style="display:flex;align-items:center;gap:7px;">
+            <span class="status-dot warn" id="sb-backend-dot"></span>
+            <span id="sb-backend-text">Checking backend...</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;">
+            <span class="status-dot warn" id="sb-model-dot"></span>
+            <span id="sb-model-text">Checking model...</span>
+          </div>
+        </div>
+      `;
+    }
+
+    const bottomNav = document.getElementById("mobile-bottom-nav");
+    if (bottomNav) {
+      bottomNav.innerHTML = NAV_ITEMS.map(
+        (n) => `
+        <a href="${n.href}" class="${n.key === activeKey ? "active" : ""}">
+          <i data-lucide="${n.icon}"></i>
+          <span>${n.label}</span>
+        </a>`
+      ).join("");
+    }
+
+    if (window.lucide) {
+      window.lucide.createIcons();
+    }
+
+    refreshStatusPills();
+  }
+
+  async function refreshStatusPills() {
+    const bDot = document.getElementById("sb-backend-dot");
+    const bText = document.getElementById("sb-backend-text");
+    const mDot = document.getElementById("sb-model-dot");
+    const mText = document.getElementById("sb-model-text");
+    const headerPill = document.getElementById("header-status-pill");
+
+    try {
+      const st = await QCApp.apiFetch("/api/system/status");
+      if (bDot) bDot.className = "status-dot online";
+      if (bText) bText.textContent = "Backend: Connected";
+      if (mDot) mDot.className = st.model_ready ? "status-dot online" : "status-dot warn";
+      if (mText) {
+        mText.textContent = st.model_ready
+          ? (st.yolo_ready ? `Model: ${st.active_model}` : `Model: 10-Img Ref (${st.reference_sample_count})`)
+          : "Model: Not Trained";
+      }
+      if (headerPill) {
+        headerPill.className = `badge ${st.model_ready ? "badge-ok" : "badge-review"}`;
+        headerPill.innerHTML = `<span class="status-dot ${st.model_ready ? "online" : "warn"}"></span>${
+          st.model_ready ? "Model Ready" : "Model Not Ready"
+        }`;
+      }
+      return st;
+    } catch {
+      if (bDot) bDot.className = "status-dot offline";
+      if (bText) bText.textContent = "Backend: Offline";
+      if (mDot) mDot.className = "status-dot offline";
+      if (mText) mText.textContent = "Cloud Read-Only Mode";
+      if (headerPill) {
+        headerPill.className = "badge badge-neutral";
+        headerPill.innerHTML = `<span class="status-dot offline"></span>Backend Offline`;
+      }
+      return null;
+    }
+  }
+
+  return { mount, refreshStatusPills };
+})();

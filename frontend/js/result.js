@@ -1,0 +1,248 @@
+/**
+ * Inspection Result Page Controller (result.html)
+ */
+
+(() => {
+  let currentRecord = null;
+
+  document.addEventListener("DOMContentLoaded", async () => {
+    QCLayout.mount("history");
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get("id");
+    if (!id) {
+      showError("ไม่พบรหัสการตรวจสอบ (Missing inspection id)");
+      return;
+    }
+
+    bindTabs();
+    await loadResult(id);
+  });
+
+  function bindTabs() {
+    document.getElementById("btn-view-annotated").addEventListener("click", () => {
+      document.getElementById("btn-view-annotated").classList.add("active");
+      document.getElementById("btn-view-original").classList.remove("active");
+      document.getElementById("res-img-annotated").classList.remove("hidden");
+      document.getElementById("res-img-original").classList.add("hidden");
+    });
+    document.getElementById("btn-view-original").addEventListener("click", () => {
+      document.getElementById("btn-view-original").classList.add("active");
+      document.getElementById("btn-view-annotated").classList.remove("active");
+      document.getElementById("res-img-original").classList.remove("hidden");
+      document.getElementById("res-img-annotated").classList.add("hidden");
+    });
+
+    document.getElementById("btn-export-pdf").addEventListener("click", () => {
+      if (!currentRecord) return;
+      const base = QCApp.getBackendUrl();
+      if (!base) {
+        window.print();
+        return;
+      }
+      window.open(`${base}/api/inspection/result/${encodeURIComponent(currentRecord.id)}/pdf`, "_blank");
+    });
+
+    document.getElementById("btn-sync-supabase").addEventListener("click", syncToSupabase);
+  }
+
+  async function loadResult(id) {
+    try {
+      const rec = await QCApp.apiFetch(`/api/inspection/result/${encodeURIComponent(id)}`);
+      currentRecord = rec;
+      renderRecord(rec);
+    } catch (err) {
+      // Fallback to Supabase by inspection_code or id
+      try {
+        const filter = /^\d+$/.test(id) ? `?id=eq.${id}` : `?inspection_code=eq.${encodeURIComponent(id)}`;
+        const rows = await QCApp.supabaseRequest("inspection_records", `${filter}&limit=1`);
+        if (rows && rows.length) {
+          const r = rows[0];
+          currentRecord = {
+            ...r,
+            opencv_analysis: r.opencv_summary || {},
+          };
+          renderRecord(currentRecord);
+          return;
+        }
+      } catch {
+        // ignore fallback failure
+      }
+      showError(err.message || "ไม่สามารถโหลดผลการตรวจสอบได้");
+    }
+  }
+
+  function showError(msg) {
+    document.getElementById("result-loading").classList.add("hidden");
+    const box = document.getElementById("result-error");
+    box.textContent = msg;
+    box.classList.remove("hidden");
+  }
+
+  function renderRecord(rec) {
+    document.getElementById("result-loading").classList.add("hidden");
+    document.getElementById("result-content").classList.remove("hidden");
+
+    document.getElementById("res-code-subtitle").textContent = `${rec.inspection_code || ""} · ${QCApp.formatDateTime(rec.created_at)}`;
+
+    const banner = document.getElementById("verdict-banner");
+    banner.className = `verdict-banner ${rec.decision || "REVIEW"}`;
+    document.getElementById("res-decision").textContent = rec.decision || "REVIEW";
+    document.getElementById("res-reason").textContent = rec.decision_reason || "-";
+    document.getElementById("res-product-badge").textContent = rec.product_id || "No Product ID";
+    document.getElementById("res-date").textContent = QCApp.formatDateTime(rec.created_at);
+
+    const modelTag = document.getElementById("res-model-tag");
+    modelTag.textContent = rec.model_used || "Not Ready";
+    modelTag.className = `badge ${rec.model_ready ? "badge-blue" : "badge-review"}`;
+
+    const annImg = document.getElementById("res-img-annotated");
+    const origImg = document.getElementById("res-img-original");
+    if (rec.annotated_image_url) annImg.src = QCApp.mediaUrl(rec.annotated_image_url);
+    if (rec.original_image_url) origImg.src = QCApp.mediaUrl(rec.original_image_url);
+
+    // Multi-angle strip
+    const multiWrap = document.getElementById("res-multi-angles");
+    if (rec.multi_angle_urls && rec.multi_angle_urls.length) {
+      multiWrap.classList.remove("hidden");
+      multiWrap.innerHTML = rec.multi_angle_urls
+        .map(
+          (u) => `<div class="thumb-item"><img src="${QCApp.escapeHtml(QCApp.mediaUrl(u))}" alt="Angle" /></div>`
+        )
+        .join("");
+    }
+
+    // Metadata
+    document.getElementById("meta-product-id").textContent = rec.product_id || "-";
+    document.getElementById("meta-part-number").textContent = rec.part_number || "-";
+    document.getElementById("meta-product-name").textContent = rec.product_name || "-";
+    document.getElementById("meta-mat-wo").textContent = `${rec.material || "-"} / ${rec.work_order || "-"}`;
+    document.getElementById("meta-conf").textContent =
+      rec.avg_confidence > 0 ? `${(rec.avg_confidence * 100).toFixed(1)}%` : "N/A";
+    document.getElementById("meta-counts").textContent = `OK: ${rec.ok_region_count || 0} · NOK: ${rec.defect_count || 0}`;
+
+    // Detections list
+    const detList = document.getElementById("res-detections-list");
+    const dets = rec.detections || [];
+    if (!dets.length) {
+      detList.innerHTML = `<div class="form-hint">ไม่พบ Bounding Box ที่บันทึกไว้</div>`;
+    } else {
+      detList.innerHTML = dets
+        .map((d) => {
+          const isOk = d.status_tag === "OK";
+          const bboxTxt = Array.isArray(d.bbox) ? d.bbox.map((v) => Math.round(v)).join(", ") : "-";
+          return `
+            <div class="list-row">
+              <span class="badge ${isOk ? "badge-ok" : "badge-ng"}">${isOk ? "OK" : "NOK"}</span>
+              <div class="list-meta">
+                <div class="list-title">${QCApp.escapeHtml(d.class_name)}</div>
+                <div class="list-sub">Confidence ${(d.confidence * 100).toFixed(1)}% · Box [${bboxTxt}] · ${d.source || ""}</div>
+              </div>
+            </div>`;
+        })
+        .join("");
+    }
+
+    // OpenCV Grid
+    const cv = rec.opencv_analysis || {};
+    const q = cv.quality || {};
+    const ed = cv.edge_detection || {};
+    const seg = cv.segmentation || {};
+    document.getElementById("res-opencv-grid").innerHTML = `
+      <div class="kv-item"><div class="kv-k">Resolution</div><div class="kv-v tabular">${cv.image_width || 0} × ${cv.image_height || 0} px</div></div>
+      <div class="kv-item"><div class="kv-k">Abnormal Surface Regions</div><div class="kv-v tabular">${cv.abnormal_region_count ?? 0} บริเวณ</div></div>
+      <div class="kv-item"><div class="kv-k">Sharpness (Laplacian)</div><div class="kv-v tabular">${q.sharpness_score ?? "-"} ${q.is_blurry ? "(Blurry)" : "(Clear)"}</div></div>
+      <div class="kv-item"><div class="kv-k">Brightness / Contrast</div><div class="kv-v tabular">${q.brightness_mean ?? "-"} / ${q.contrast_std ?? "-"}</div></div>
+      <div class="kv-item"><div class="kv-k">Edge Density (Canny)</div><div class="kv-v tabular">${ed.edge_density !== undefined ? (ed.edge_density * 100).toFixed(2) + "%" : "-"}</div></div>
+      <div class="kv-item"><div class="kv-k">Valid Contours</div><div class="kv-v tabular">${seg.valid_contours ?? "-"} / ${seg.total_contours ?? "-"}</div></div>
+    `;
+
+    // Metrology Grid
+    const m = rec.measurement || {};
+    const mBadge = document.getElementById("res-metrology-badge");
+    if (m.defect_only_mode) {
+      mBadge.textContent = "Defect-Only Mode";
+      mBadge.className = "badge badge-blue";
+    } else if (!m.calibrated) {
+      mBadge.textContent = "Uncalibrated";
+      mBadge.className = "badge badge-neutral";
+    } else if (m.within_tolerance === true) {
+      mBadge.textContent = "Within Tolerance";
+      mBadge.className = "badge badge-ok";
+    } else if (m.within_tolerance === false) {
+      mBadge.textContent = "Out of Tolerance";
+      mBadge.className = "badge badge-ng";
+    } else {
+      mBadge.textContent = "Measured";
+      mBadge.className = "badge badge-blue";
+    }
+    document.getElementById("res-metrology-summary").textContent = m.summary || "-";
+    document.getElementById("res-metrology-grid").innerHTML = `
+      <div class="kv-item"><div class="kv-k">Width × Height (px)</div><div class="kv-v tabular">${m.width_px || 0} × ${m.height_px || 0} px</div></div>
+      <div class="kv-item"><div class="kv-k">Width × Height (mm)</div><div class="kv-v tabular">${m.width_mm != null ? `${m.width_mm} × ${m.height_mm} mm` : "N/A"}</div></div>
+      <div class="kv-item"><div class="kv-k">Standard / Tolerance</div><div class="kv-v tabular">${m.standard_width_mm != null ? `${m.standard_width_mm} mm (±${m.tolerance_mm} mm)` : "-"}</div></div>
+      <div class="kv-item"><div class="kv-k">Shape / Circularity</div><div class="kv-v">${QCApp.escapeHtml(m.shape_type || "-")} (${m.circularity || 0})</div></div>
+    `;
+
+    // 10-Point Verifications
+    const vers = rec.verifications || [];
+    const passCount = vers.filter((v) => v.status === "PASS").length;
+    document.getElementById("res-verify-summary").textContent = `PASS ${passCount} / ${vers.length}`;
+    document.getElementById("res-verifications-list").innerHTML = vers
+      .map(
+        (v) => `
+        <div class="verify-item">
+          <div style="display:flex;gap:10px;align-items:flex-start;flex:1;">
+            <span class="verify-num">${v.step_number}</span>
+            <div>
+              <div style="font-size:14px;font-weight:600;color:var(--text-primary);">
+                ${QCApp.escapeHtml(v.rule_name)}
+                <span style="font-weight:400;color:var(--text-muted);font-size:12px;"> · ${QCApp.escapeHtml(v.rule_name_th || "")}</span>
+              </div>
+              <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px;">${QCApp.escapeHtml(v.detail || "")}</div>
+            </div>
+          </div>
+          <span class="badge ${QCApp.badgeClass(v.status)}">${QCApp.escapeHtml(v.status)}</span>
+        </div>`
+      )
+      .join("");
+
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  async function syncToSupabase() {
+    if (!currentRecord) return;
+    try {
+      await QCApp.supabaseRequest("inspection_records?on_conflict=inspection_code", "", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify({
+          inspection_code: currentRecord.inspection_code,
+          product_id: currentRecord.product_id || "",
+          part_number: currentRecord.part_number || "",
+          product_name: currentRecord.product_name || "",
+          material: currentRecord.material || "",
+          work_order: currentRecord.work_order || "",
+          original_image_url: QCApp.mediaUrl(currentRecord.original_image_url || ""),
+          annotated_image_url: QCApp.mediaUrl(currentRecord.annotated_image_url || ""),
+          decision: currentRecord.decision || "REVIEW",
+          decision_reason: currentRecord.decision_reason || "",
+          model_used: currentRecord.model_used || "",
+          model_ready: Boolean(currentRecord.model_ready),
+          defect_count: Number(currentRecord.defect_count || 0),
+          ok_region_count: Number(currentRecord.ok_region_count || 0),
+          avg_confidence: Number(currentRecord.avg_confidence || 0),
+          opencv_summary: currentRecord.opencv_analysis || {},
+          detections: currentRecord.detections || [],
+          measurement: currentRecord.measurement || {},
+          verifications: currentRecord.verifications || [],
+          processing_time_ms: Number(currentRecord.processing_time_ms || 0),
+          defect_only_mode: Boolean(currentRecord.defect_only_mode),
+          created_at: currentRecord.created_at,
+        }),
+      });
+      QCApp.showToast("บันทึกข้อมูลไปยัง Supabase Cloud สำเร็จ", "success");
+    } catch (err) {
+      QCApp.showToast(`Sync Supabase ไม่สำเร็จ: ${err.message}`, "warning", 5000);
+    }
+  }
+})();
