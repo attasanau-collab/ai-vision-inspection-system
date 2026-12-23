@@ -71,6 +71,16 @@ window.QCApp = (() => {
     if (key) localStorage.setItem("qc_supabase_key", key.trim());
   }
 
+  function getGroqApiKey() {
+    return (localStorage.getItem("qc_groq_api_key") || "").trim();
+  }
+
+  function setGroqApiKey(key) {
+    const clean = (key || "").trim();
+    if (clean) localStorage.setItem("qc_groq_api_key", clean);
+    else localStorage.removeItem("qc_groq_api_key");
+  }
+
   function getGeminiApiKey() {
     return (localStorage.getItem("qc_gemini_api_key") || "").trim();
   }
@@ -84,7 +94,7 @@ window.QCApp = (() => {
   let _serverAiStatusCache = null;
   async function getAIVisionStatus(forceRefresh = false) {
     if (_serverAiStatusCache && !forceRefresh) {
-      const localKey = getGeminiApiKey();
+      const localKey = getGroqApiKey() || getGeminiApiKey();
       return {
         ..._serverAiStatusCache,
         local_key_configured: Boolean(localKey),
@@ -92,23 +102,28 @@ window.QCApp = (() => {
       };
     }
     let serverConfigured = false;
+    let groqConfigured = false;
     let endpointAvailable = false;
+    let model = "llama-4-scout";
     try {
       const r = await fetch("/api/ai-inspect", { method: "GET" });
       if (r.ok) {
         const j = await r.json();
         endpointAvailable = Boolean(j.available);
         serverConfigured = Boolean(j.server_key_configured);
+        groqConfigured = Boolean(j.groq_configured);
+        model = j.model || model;
       }
     } catch {
-      // local static / FastAPI without Vercel serverless function
+      // local static / FastAPI
     }
     _serverAiStatusCache = {
       endpoint_available: endpointAvailable,
       server_key_configured: serverConfigured,
-      model: "gemini-2.5-flash",
+      groq_configured: groqConfigured,
+      model,
     };
-    const localKey = getGeminiApiKey();
+    const localKey = getGroqApiKey() || getGeminiApiKey();
     return {
       ..._serverAiStatusCache,
       local_key_configured: Boolean(localKey),
@@ -512,6 +527,8 @@ window.QCApp = (() => {
     setBackendUrl,
     getSupabaseConfig,
     setSupabaseConfig,
+    getGroqApiKey,
+    setGroqApiKey,
     getGeminiApiKey,
     setGeminiApiKey,
     getAIVisionStatus,

@@ -832,14 +832,15 @@ window.QCBrowserVision = (() => {
   }
 
   // ------------------------------------------------------------------
-  // Optional Cloud Gemini Vision (Skipped cleanly if 403/billing error)
+  // Optional Cloud AI Vision (Groq Llama 4 Vision FREE / Gemini Vision)
   // ------------------------------------------------------------------
   async function tryCloudAIVision(origDataUrl, img, productInfo, defectClasses, trainingSamples) {
     if (_cloudVisionBlocked) return null;
     const aiStatus = await QCApp.getAIVisionStatus();
     if (!aiStatus.ready) return null;
 
-    const apiKey = QCApp.getGeminiApiKey();
+    const groqKey = QCApp.getGroqApiKey();
+    const geminiKey = QCApp.getGeminiApiKey();
     const okRefs = (trainingSamples || []).filter((s) => s.sample_type === "OK" && s.image_data_url).slice(0, 2);
     const ngRefs = (trainingSamples || []).filter((s) => s.sample_type !== "OK" && s.image_data_url).slice(0, 2);
     const refSamples = [...okRefs, ...ngRefs].map((s) => ({
@@ -857,7 +858,8 @@ window.QCBrowserVision = (() => {
           productInfo,
           defectClasses,
           referenceSamples: refSamples,
-          geminiApiKey: apiKey || undefined,
+          groqApiKey: groqKey || undefined,
+          geminiApiKey: geminiKey || undefined,
         }),
       });
       const ct = r.headers.get("content-type") || "";
@@ -885,7 +887,7 @@ window.QCBrowserVision = (() => {
           bbox: [x1, y1, x2, y2],
           area_px: Math.round((x2 - x1) * (y2 - y1)),
           detail_th: d.detail_th || "",
-          source: "ai_vision",
+          source: aiRes.provider === "groq" ? "groq_vision" : "ai_vision",
         });
       }
 
@@ -897,7 +899,7 @@ window.QCBrowserVision = (() => {
 
       return {
         model_ready: true,
-        model_used: `AI Vision (${aiRes.model || "gemini-2.5-flash"})`,
+        model_used: aiRes.provider === "groq" ? "Groq AI Vision (Llama 4 Scout)" : `AI Vision (${aiRes.model || "gemini-2.5-flash"})`,
         product_detected: aiRes.product_detected || "",
         overall_assessment: aiRes.overall_assessment || "REVIEW",
         summary_th: aiRes.summary_th || "",
@@ -1083,17 +1085,24 @@ window.QCBrowserVision = (() => {
     const settings = settingsBundle?.settings || {};
     const defectClasses = settingsBundle?.defect_classes || [];
 
-    // 1. Primary: Free On-Device MobileNet v2 PatchCore (always free, zero billing, focuses ONLY on foreground object!)
-    let aiResult = null;
-    if (model && model.version === "patchcore-v3") {
-      const sensitivity = Number(settings.opencv_anomaly_sensitivity || 0.55);
-      aiResult = await runPatchCoreInspection(img, cvAnalysis, model, sensitivity);
-    }
+    // 1. Zero-Training Cloud AI Vision (Groq Llama 4 Scout FREE or working Gemini key) — inspects ANY product immediately!
+    let aiResult = await tryCloudAIVision(origDataUrl, img, productInfo, defectClasses, trainingSamples);
 
-    // 2. Optional Cloud AI Vision if user has a working non-school API key (and PatchCore not trained yet)
+    // 2. Free On-Device MobileNet v2 PatchCore (auto-trains seamlessly if OK samples already exist!)
     if (!aiResult || !aiResult.model_ready) {
-      const cloudRes = await tryCloudAIVision(origDataUrl, img, productInfo, defectClasses, trainingSamples);
-      if (cloudRes) aiResult = cloudRes;
+      let activeModel = model;
+      if ((!activeModel || activeModel.version !== "patchcore-v3") && Array.isArray(trainingSamples)) {
+        const okSamples = trainingSamples.filter((s) => String(s.sample_type || "").toUpperCase() === "OK" && s.image_data_url);
+        if (okSamples.length >= 2) {
+          QCApp.showToast(`กำลังให้ AI เรียนรู้จากภาพที่บันทึกไว้ ${trainingSamples.length} ภาพอัตโนมัติ...`, "info", 3500);
+          activeModel = await trainFromSamples(trainingSamples);
+          await QCApp.cloudSaveBrowserModel(activeModel);
+        }
+      }
+      if (activeModel && activeModel.version === "patchcore-v3") {
+        const sensitivity = Number(settings.opencv_anomaly_sensitivity || 0.55);
+        aiResult = await runPatchCoreInspection(img, cvAnalysis, activeModel, sensitivity);
+      }
     }
 
     if (!aiResult) {

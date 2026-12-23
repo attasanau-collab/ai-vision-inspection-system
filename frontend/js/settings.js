@@ -863,29 +863,35 @@
     document.getElementById("conn-backend-url").value = QCApp.getBackendUrl();
     document.getElementById("conn-sb-url").value = sb.url;
     document.getElementById("conn-sb-key").value = sb.key;
+    const groqInput = document.getElementById("conn-groq-key");
+    if (groqInput) groqInput.value = QCApp.getGroqApiKey();
     const gInput = document.getElementById("conn-gemini-key");
     if (gInput) gInput.value = QCApp.getGeminiApiKey();
 
     const btnSaveAi = document.getElementById("btn-save-ai-key");
     if (btnSaveAi) {
       btnSaveAi.addEventListener("click", async () => {
-        const key = (document.getElementById("conn-gemini-key").value || "").trim();
-        if (!key) {
-          QCApp.showToast("กรุณาวาง Gemini API Key ก่อนบันทึก", "warning");
+        const groqKey = (document.getElementById("conn-groq-key")?.value || "").trim();
+        const gemKey = (document.getElementById("conn-gemini-key")?.value || "").trim();
+        if (!groqKey && !gemKey) {
+          QCApp.showToast("กรุณาวาง Groq API Key (gsk_...) หรือ Gemini Key ก่อนบันทึก", "warning");
           return;
         }
-        QCApp.setGeminiApiKey(key);
+        QCApp.setGroqApiKey(groqKey);
+        QCApp.setGeminiApiKey(gemKey);
         await refreshAIVisionBadge();
         QCLayout.refreshStatusPills();
-        QCApp.showToast("เปิดใช้งาน Auto AI Vision แล้ว! ไปที่หน้า Inspect เพื่อถ่ายภาพตรวจได้ทันที", "success", 4500);
+        QCApp.showToast("เปิดใช้งาน Auto AI Vision แล้ว! ถ่ายรูปตรวจสินค้าได้ทันทีโดยไม่ต้องเทรน", "success", 4500);
       });
     }
 
     const btnClearAi = document.getElementById("btn-clear-ai-key");
     if (btnClearAi) {
       btnClearAi.addEventListener("click", async () => {
+        QCApp.setGroqApiKey("");
         QCApp.setGeminiApiKey("");
-        document.getElementById("conn-gemini-key").value = "";
+        if (document.getElementById("conn-groq-key")) document.getElementById("conn-groq-key").value = "";
+        if (document.getElementById("conn-gemini-key")) document.getElementById("conn-gemini-key").value = "";
         await refreshAIVisionBadge();
         QCLayout.refreshStatusPills();
         QCApp.showToast("ล้าง AI Key ในเครื่องนี้แล้ว", "info");

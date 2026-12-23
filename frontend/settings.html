@@ -416,12 +416,17 @@
 
           <div class="stack-12">
             <div class="form-group">
-              <label class="form-label" for="conn-gemini-key">Gemini Vision API Key (สมัครฟรีได้ที่ Google AI Studio)</label>
-              <input id="conn-gemini-key" type="password" class="form-input" placeholder="AIzaSy..." autocomplete="off" />
+              <label class="form-label" for="conn-groq-key">Groq Vision API Key (แนะนำ · ฟรี 100% ทุกอีเมล ไม่ต้องผูกบัตร)</label>
+              <input id="conn-groq-key" type="password" class="form-input" placeholder="gsk_..." autocomplete="off" />
               <span class="form-hint">
-                รับ Key ฟรีที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:underline;">aistudio.google.com/apikey</a>
-                · หรือตั้งค่า <code>GEMINI_API_KEY</code> ใน Vercel Environment Variables เพื่อให้ทุกเครื่องใช้งานได้ทันทีโดยไม่ต้องกรอก Key ซ้ำ
+                รับ Key ฟรีที่ <a href="https://console.groq.com/keys" target="_blank" rel="noopener" style="color:var(--blue);text-decoration:underline;">console.groq.com/keys</a>
+                · ใช้โมเดล <strong>Llama 4 Scout Vision</strong> ตรวจสินค้าได้ทันทีโดย<strong>ไม่ต้องเทรนก่อน</strong> (หรือตั้ง <code>GROQ_API_KEY</code> ใน Vercel)
               </span>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="conn-gemini-key">Gemini Vision API Key (ทางเลือก — สำหรับ Gmail ส่วนตัว)</label>
+              <input id="conn-gemini-key" type="password" class="form-input" placeholder="AIzaSy..." autocomplete="off" />
             </div>
 
             <div style="display:flex;gap:8px;flex-wrap:wrap;">

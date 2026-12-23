@@ -139,25 +139,32 @@ window.QCLayout = (() => {
       }
     }
 
-    // Standalone Vercel + Supabase Cloud Mode (Free MobileNet v2 PatchCore)
-    const model = await QCApp.cloudGetBrowserModel();
+    // Standalone Vercel + Supabase Cloud Mode (Free Groq AI Vision + MobileNet v2 PatchCore)
+    const [model, aiStatus] = await Promise.all([
+      QCApp.cloudGetBrowserModel(),
+      QCApp.getAIVisionStatus(),
+    ]);
     const localTrained = Boolean(model && model.version === "patchcore-v3" && model.ok_tile_banks?.length);
+    const groqReady = Boolean(aiStatus.groq_configured || QCApp.getGroqApiKey());
+    const ready = Boolean(groqReady || localTrained);
 
     if (bDot) bDot.className = "status-dot online";
-    if (bText) bText.textContent = "MobileNet AI + Supabase";
-    if (mDot) mDot.className = localTrained ? "status-dot online" : "status-dot warn";
+    if (bText) bText.textContent = groqReady ? "Groq AI Vision + Supabase" : "MobileNet AI + Supabase";
+    if (mDot) mDot.className = ready ? "status-dot online" : "status-dot warn";
     if (mText) {
-      mText.textContent = localTrained
+      mText.textContent = groqReady
+        ? "Auto AI Vision (No Train)"
+        : localTrained
         ? `PatchCore AI (OK ${model.ok_count} / NG ${model.ng_count})`
-        : "รอเทรน AI (ฟรี · ไม่ต้องลากกรอบ)";
+        : "Auto-Train Ready";
     }
     syncPills(
-      `badge ${localTrained ? "badge-ok" : "badge-review"}`,
-      `<span class="status-dot ${localTrained ? "online" : "warn"}"></span>${
-        localTrained ? "AI Model Ready" : "Train AI (Free)"
+      `badge ${ready ? "badge-ok" : "badge-review"}`,
+      `<span class="status-dot ${ready ? "online" : "warn"}"></span>${
+        groqReady ? "AI Vision Ready" : localTrained ? "AI Model Ready" : "Ready to Train"
       }`
     );
-    return { mode: "supabase", model_ready: localTrained, model };
+    return { mode: "supabase", model_ready: ready, model };
   }
 
   return { mount, refreshStatusPills };
