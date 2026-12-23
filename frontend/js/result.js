@@ -46,29 +46,24 @@
   }
 
   async function loadResult(id) {
-    try {
-      const rec = await QCApp.apiFetch(`/api/inspection/result/${encodeURIComponent(id)}`);
-      currentRecord = rec;
-      renderRecord(rec);
-    } catch (err) {
-      // Fallback to Supabase by inspection_code or id
+    if (QCApp.hasPythonBackend()) {
       try {
-        const filter = /^\d+$/.test(id) ? `?id=eq.${id}` : `?inspection_code=eq.${encodeURIComponent(id)}`;
-        const rows = await QCApp.supabaseRequest("inspection_records", `${filter}&limit=1`);
-        if (rows && rows.length) {
-          const r = rows[0];
-          currentRecord = {
-            ...r,
-            opencv_analysis: r.opencv_summary || {},
-          };
-          renderRecord(currentRecord);
-          return;
-        }
+        const rec = await QCApp.apiFetch(`/api/inspection/result/${encodeURIComponent(id)}`);
+        currentRecord = rec;
+        renderRecord(rec);
+        return;
       } catch {
-        // ignore fallback failure
+        // fall through to Supabase Cloud
       }
-      showError(err.message || "ไม่สามารถโหลดผลการตรวจสอบได้");
     }
+
+    const cloudRec = await QCApp.cloudGetInspectionById(id);
+    if (cloudRec) {
+      currentRecord = cloudRec;
+      renderRecord(cloudRec);
+      return;
+    }
+    showError("ไม่พบผลการตรวจสอบที่เลือก");
   }
 
   function showError(msg) {

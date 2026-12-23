@@ -1,7 +1,6 @@
 /**
  * Dashboard Controller (index.html)
- * Loads live inspection stats from FastAPI (SQLite), with automatic Supabase cloud fallback
- * if opened remotely on Vercel while the local Python server is offline.
+ * Works seamlessly in BOTH Python FastAPI mode and Standalone Vercel + Supabase Cloud mode.
  */
 
 (() => {
@@ -18,66 +17,45 @@
     const sourceBadge = document.getElementById("data-source-badge");
     const alertEl = document.getElementById("model-alert");
 
-    try {
-      const [stats, status] = await Promise.all([
-        QCApp.apiFetch("/api/dashboard/stats"),
-        QCApp.apiFetch("/api/system/status"),
-      ]);
-
-      if (sourceBadge) {
-        sourceBadge.textContent = "Backend SQLite";
-        sourceBadge.className = "badge badge-ok";
-      }
-
-      if (!status.model_ready && alertEl) {
-        alertEl.classList.remove("hidden");
-      }
-
-      renderDashboard(stats);
-    } catch (err) {
-      // Try Supabase Cloud fallback so Vercel dashboard still shows synced history
+    if (QCApp.hasPythonBackend()) {
       try {
-        const rows = await QCApp.supabaseRequest(
-          "inspection_records",
-          "?select=*&order=created_at.desc&limit=100"
-        );
+        const [stats, status] = await Promise.all([
+          QCApp.apiFetch("/api/dashboard/stats"),
+          QCApp.apiFetch("/api/system/status"),
+        ]);
         if (sourceBadge) {
-          sourceBadge.textContent = "Supabase Cloud";
-          sourceBadge.className = "badge badge-blue";
+          sourceBadge.textContent = "Python + Supabase";
+          sourceBadge.className = "badge badge-ok";
         }
-        if (alertEl) {
-          alertEl.classList.remove("hidden");
-          document.getElementById("model-alert-title").textContent = "เชื่อมต่อผ่าน Supabase Cloud (Backend Python ออฟไลน์)";
-          document.getElementById("model-alert-desc").textContent =
-            "สามารถดูสถิติและประวัติได้ตามปกติ หากต้องการถ่ายภาพตรวจด้วย YOLO + OpenCV กรุณาเชื่อมต่อ Backend URL ในหน้า Settings";
-        }
-        renderDashboard(computeStatsFromSupabase(rows || []));
+        if (!status.model_ready && alertEl) alertEl.classList.remove("hidden");
+        renderDashboard(stats);
+        return;
       } catch {
-        if (sourceBadge) {
-          sourceBadge.textContent = "Offline";
-          sourceBadge.className = "badge badge-neutral";
-        }
-        if (alertEl) {
-          alertEl.classList.remove("hidden");
-          document.getElementById("model-alert-title").textContent = "ยังไม่ได้เชื่อมต่อ Backend Python";
-          document.getElementById("model-alert-desc").textContent =
-            err.message || "กรุณารัน run.bat บนเครื่องเซิร์ฟเวอร์ หรือตั้งค่า Backend URL ในหน้า Settings";
-        }
-        renderDashboard({
-          total: 0,
-          ok_count: 0,
-          ng_count: 0,
-          review_count: 0,
-          pass_rate: 0,
-          daily_trend: [],
-          defect_distribution: [],
-          recent_inspections: [],
-        });
+        // fall back seamlessly to Supabase Cloud
       }
     }
+
+    // Standalone Supabase Cloud Mode (Vercel default)
+    const [rows, model] = await Promise.all([
+      QCApp.cloudListInspections(),
+      QCApp.cloudGetBrowserModel(),
+    ]);
+    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+
+    if (sourceBadge) {
+      sourceBadge.textContent = "Supabase Cloud";
+      sourceBadge.className = "badge badge-blue";
+    }
+    if (!ready && alertEl) {
+      alertEl.classList.remove("hidden");
+      document.getElementById("model-alert-title").textContent = "ยังไม่ได้เทรนโมเดล (โหมด Supabase Cloud)";
+      document.getElementById("model-alert-desc").textContent =
+        "กรุณาไปที่หน้า Settings -> เทรนโมเดล (10 ภาพ) เพื่อสอนจุดดี (OK) และจุดเสีย (NOK) บนมือถือได้เลยโดยไม่ต้องเปิดคอมพิวเตอร์";
+    }
+    renderDashboard(computeStats(rows || []));
   }
 
-  function computeStatsFromSupabase(rows) {
+  function computeStats(rows) {
     const total = rows.length;
     const ok_count = rows.filter((r) => r.decision === "OK").length;
     const ng_count = rows.filter((r) => r.decision === "NG").length;
@@ -112,7 +90,7 @@
       .slice(0, 8);
 
     const recent_inspections = rows.slice(0, 6).map((r) => ({
-      id: r.inspection_code || r.id,
+      id: r.id || r.inspection_code,
       inspection_code: r.inspection_code || String(r.id),
       product_id: r.product_id || "Unassigned",
       product_name: r.product_name || "-",
@@ -148,7 +126,6 @@
     const ctx = document.getElementById("passRateChart");
     if (!ctx || !window.Chart) return;
     if (passRateChart) passRateChart.destroy();
-
     const hasData = stats.total > 0;
     passRateChart = new Chart(ctx, {
       type: "doughnut",
@@ -175,7 +152,6 @@
     const ctx = document.getElementById("trendChart");
     if (!ctx || !window.Chart) return;
     if (trendChart) trendChart.destroy();
-
     const labels = days.length ? days.map((d) => d.day.slice(5)) : ["No Data"];
     trendChart = new Chart(ctx, {
       type: "bar",
@@ -203,31 +179,17 @@
     const ctx = document.getElementById("defectChart");
     if (!ctx || !window.Chart) return;
     if (defectChart) defectChart.destroy();
-
-    const labels = dist.length ? dist.map((d) => d.class_name) : ["No defects recorded"];
-    const values = dist.length ? dist.map((d) => d.cnt) : [0];
-
     defectChart = new Chart(ctx, {
       type: "bar",
       data: {
-        labels,
-        datasets: [
-          {
-            label: "Count",
-            data: values,
-            backgroundColor: "#2563eb",
-            borderRadius: 5,
-          },
-        ],
+        labels: dist.length ? dist.map((d) => d.class_name) : ["No defects recorded"],
+        datasets: [{ label: "Count", data: dist.length ? dist.map((d) => d.cnt) : [0], backgroundColor: "#2563eb", borderRadius: 5 }],
       },
       options: {
         indexAxis: "y",
         responsive: true,
         maintainAspectRatio: false,
-        scales: {
-          x: { beginAtZero: true, ticks: { precision: 0 } },
-          y: { grid: { display: false } },
-        },
+        scales: { x: { beginAtZero: true, ticks: { precision: 0 } }, y: { grid: { display: false } } },
         plugins: { legend: { display: false } },
       },
     });
@@ -236,10 +198,7 @@
   function renderRecentList(items) {
     const container = document.getElementById("recent-list");
     if (!items.length) {
-      container.innerHTML = `
-        <div style="text-align:center;padding:28px 12px;color:var(--text-muted);">
-          ยังไม่มีรายการตรวจสอบในระบบ — กดปุ่ม <strong>Inspect</strong> เพื่อเริ่มตรวจสอบชิ้นงานแรก
-        </div>`;
+      container.innerHTML = `<div style="text-align:center;padding:28px 12px;color:var(--text-muted);">ยังไม่มีรายการตรวจสอบในระบบ — กดปุ่ม <strong>Inspect</strong> เพื่อเริ่มตรวจสอบชิ้นงานแรก</div>`;
       return;
     }
 
@@ -253,9 +212,7 @@
             ${thumb}
             <div class="list-meta">
               <div class="list-title">${QCApp.escapeHtml(item.product_id)} · ${QCApp.escapeHtml(item.product_name)}</div>
-              <div class="list-sub">
-                ${QCApp.escapeHtml(item.inspection_code)} · ตำหนิ ${item.defect_count} จุด · ${QCApp.formatDateTime(item.created_at)}
-              </div>
+              <div class="list-sub">${QCApp.escapeHtml(item.inspection_code)} · ตำหนิ ${item.defect_count} จุด · ${QCApp.formatDateTime(item.created_at)}</div>
             </div>
             <span class="badge ${QCApp.badgeClass(item.decision)}">${QCApp.escapeHtml(item.decision)}</span>
           </a>`;

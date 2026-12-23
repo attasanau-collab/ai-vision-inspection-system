@@ -1,18 +1,18 @@
 /**
  * Settings & 10-Image Model Trainer Controller (settings.html)
- * Features:
- *  1. Interactive Touch + Mouse Bounding Box Annotator Canvas (Green OK / Red NOK boxes)
- *  2. 10-Image Training Sample Management + Live YOLO & Scale-Invariant Training Progress
- *  3. Product Standards CRUD
- *  4. YOLO / OpenCV / Camera Settings
- *  5. FastAPI Backend URL + Supabase Cloud Connection Testing
+ * Dual-Mode:
+ *  - Python FastAPI Mode: Trains Ultralytics YOLO (best.pt) + OpenCV Reference Profile & syncs Supabase
+ *  - Standalone Vercel + Supabase Cloud Mode: Saves 10+ annotated photos to Supabase & trains
+ *    Scale-Invariant Mobile Vision Model directly on the phone, storing the model in Supabase!
  */
 
 (() => {
+  let usePythonBackend = false;
+
   // Annotator State
   let currentFile = null;
   let loadedImg = null;
-  let boxes = []; // { status_tag: 'OK'|'NOK', class_name: string, bbox: [x1,y1,x2,y2] normalized 0..1 }
+  let boxes = [];
   let drawTag = "NOK";
   let isDrawing = false;
   let startPt = null;
@@ -27,13 +27,19 @@
     bindSettingsForm();
     bindConnectionForm();
 
+    if (QCApp.hasPythonBackend()) {
+      try {
+        await QCApp.apiFetch("/api/system/status");
+        usePythonBackend = true;
+      } catch {
+        usePythonBackend = false;
+      }
+    }
+
     if (window.location.hash === "#train") activateTab("train");
     await Promise.all([loadTrainingSamples(), loadTrainingStatus(), loadProducts(), loadSettings()]);
   });
 
-  // ------------------------------------------------------------------
-  // TABS
-  // ------------------------------------------------------------------
   function bindTabs() {
     document.querySelectorAll("#settings-tabs .tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => activateTab(btn.dataset.tab));
@@ -89,6 +95,7 @@
     btnOk.addEventListener("click", () => {
       drawTag = "OK";
       btnOk.className = "btn btn-ok btn-sm";
+      btnOk.style.color = "#fff";
       btnNok.className = "btn btn-secondary btn-sm";
       btnNok.style.borderColor = "var(--ng)";
       btnNok.style.color = "var(--ng-text)";
@@ -143,7 +150,6 @@
           class_name: clsName,
           bbox: previewRect.map((v) => Number(v.toFixed(4))),
         });
-        // Auto switch sample_type to NG if user drew a NOK defect box
         if (drawTag === "NOK") {
           document.getElementById("train-sample-type").value = "NG";
         }
@@ -156,7 +162,6 @@
     canvas.addEventListener("mousedown", onStart);
     canvas.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onEnd);
-
     canvas.addEventListener("touchstart", onStart, { passive: false });
     canvas.addEventListener("touchmove", onMove, { passive: false });
     window.addEventListener("touchend", onEnd);
@@ -178,7 +183,11 @@
     document.getElementById("btn-refresh-samples").addEventListener("click", loadTrainingSamples);
     document.getElementById("upload-pt-input").addEventListener("change", uploadWeightsFile);
 
-    // Paint initial empty canvas message
+    drawEmptyCanvas();
+  }
+
+  function drawEmptyCanvas() {
+    const canvas = document.getElementById("annotator-canvas");
     const ctx = canvas.getContext("2d");
     ctx.fillStyle = "#0f172a";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -266,17 +275,36 @@
     const btn = document.getElementById("btn-save-sample");
     btn.disabled = true;
     try {
-      const fd = new FormData();
-      fd.append("file", currentFile);
-      fd.append("product_id", "GENERAL");
-      fd.append("sample_type", sampleType);
-      fd.append("annotations_json", JSON.stringify(boxes));
+      if (usePythonBackend) {
+        const fd = new FormData();
+        fd.append("file", currentFile);
+        fd.append("product_id", "GENERAL");
+        fd.append("sample_type", sampleType);
+        fd.append("annotations_json", JSON.stringify(boxes));
+        await QCApp.apiFetch("/api/training/samples", { method: "POST", body: fd });
+        QCApp.showToast("บันทึกภาพตัวอย่างเข้าชุดเทรนแล้ว", "success");
+      } else {
+        const compressed = await QCBrowserVision.compressImage(currentFile, 640, 0.78);
+        const { synced } = await QCApp.cloudAddTrainingSample({
+          product_id: "GENERAL",
+          sample_type: sampleType,
+          image_name: currentFile.name || `sample_${Date.now()}.jpg`,
+          image_data_url: compressed.dataUrl,
+          image_width: compressed.width,
+          image_height: compressed.height,
+          annotations: boxes,
+          notes: "",
+        });
+        QCApp.showToast(
+          synced ? "บันทึกภาพตัวอย่างลง Supabase สำเร็จ" : "บันทึกภาพตัวอย่างแล้ว (อัปเดต supabase/schema.sql เพื่อซิงก์คลาวด์)",
+          "success"
+        );
+      }
 
-      await QCApp.apiFetch("/api/training/samples", { method: "POST", body: fd });
-      QCApp.showToast("บันทึกภาพตัวอย่างเข้าชุดเทรนแล้ว", "success");
       currentFile = null;
       loadedImg = null;
       boxes = [];
+      drawEmptyCanvas();
       renderBoxesList();
       await Promise.all([loadTrainingSamples(), loadTrainingStatus()]);
     } catch (err) {
@@ -289,44 +317,60 @@
   async function loadTrainingSamples() {
     const wrap = document.getElementById("training-samples-list");
     try {
-      const data = await QCApp.apiFetch("/api/training/samples");
-      const items = data.items || [];
+      let items = [];
+      if (usePythonBackend) {
+        const data = await QCApp.apiFetch("/api/training/samples");
+        items = data.items || [];
+      } else {
+        items = await QCApp.cloudListTrainingSamples();
+      }
+
+      const minImgs = Number(document.getElementById("set-min-train")?.value || 10);
       const count = items.length;
-      const pct = Math.min(100, Math.round((count / 10) * 100));
+      const pct = Math.min(100, Math.round((count / Math.max(1, minImgs)) * 100));
 
       document.getElementById("train-sample-progress").style.width = `${pct}%`;
       const badge = document.getElementById("train-count-badge");
-      badge.textContent = `${count} / 10 ภาพ`;
-      badge.className = `badge ${count >= 10 ? "badge-ok" : "badge-review"}`;
+      badge.textContent = `${count} / ${minImgs} ภาพ`;
+      badge.className = `badge ${count >= minImgs ? "badge-ok" : "badge-review"}`;
 
       if (!items.length) {
-        wrap.innerHTML = `<div class="form-hint">ยังไม่มีภาพตัวอย่างในชุดเทรน</div>`;
+        wrap.innerHTML = `<div class="form-hint">ยังไม่มีภาพตัวอย่างในชุดเทรน — ถ่ายภาพชิ้นงานปกติ (OK) และภาพมีจุดเสีย (NG) ด้านบนให้ครบ 10 ภาพ</div>`;
         return;
       }
 
       wrap.innerHTML = items
         .map((s) => {
-          const okN = (s.annotations || []).filter((a) => a.status_tag === "OK").length;
-          const ngN = (s.annotations || []).filter((a) => a.status_tag !== "OK").length;
+          const annos = Array.isArray(s.annotations) ? s.annotations : [];
+          const okN = annos.filter((a) => a.status_tag === "OK").length;
+          const ngN = annos.filter((a) => a.status_tag !== "OK").length;
+          const thumbSrc = QCApp.mediaUrl(s.image_url || s.image_data_url || "");
+          const thumbHtml = thumbSrc
+            ? `<img class="list-thumb" src="${QCApp.escapeHtml(thumbSrc)}" alt="Sample" />`
+            : `<div class="list-thumb" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--text-muted);">IMG</div>`;
           return `
             <div class="list-row">
-              <img class="list-thumb" src="${QCApp.escapeHtml(QCApp.mediaUrl(s.image_url))}" alt="Sample" />
+              ${thumbHtml}
               <div class="list-meta">
                 <div class="list-title">Sample #${s.id} · ${QCApp.escapeHtml(s.sample_type)}</div>
-                <div class="list-sub">กรอบ OK: ${okN} · กรอบ NOK: ${ngN} · ${s.image_width}×${s.image_height}</div>
+                <div class="list-sub">กรอบ OK: ${okN} · กรอบ NOK: ${ngN} · ${s.image_width || 0}×${s.image_height || 0}</div>
               </div>
-              <button type="button" class="btn btn-danger-outline btn-sm" onclick="window._deleteSample(${s.id})">ลบ</button>
+              <button type="button" class="btn btn-danger-outline btn-sm" onclick="window._deleteSample('${s.id}')">ลบ</button>
             </div>`;
         })
         .join("");
     } catch {
-      wrap.innerHTML = `<div class="form-hint">ไม่สามารถโหลดชุดภาพเทรนได้ (ตรวจสอบการเชื่อมต่อ Backend)</div>`;
+      wrap.innerHTML = `<div class="form-hint">ไม่สามารถโหลดชุดภาพเทรนได้</div>`;
     }
   }
 
   window._deleteSample = async (id) => {
     try {
-      await QCApp.apiFetch(`/api/training/samples/${id}`, { method: "DELETE" });
+      if (usePythonBackend) {
+        await QCApp.apiFetch(`/api/training/samples/${id}`, { method: "DELETE" });
+      } else {
+        await QCApp.cloudDeleteTrainingSample(id);
+      }
       QCApp.showToast("ลบภาพตัวอย่างแล้ว", "success");
       await Promise.all([loadTrainingSamples(), loadTrainingStatus()]);
     } catch (err) {
@@ -337,31 +381,94 @@
   async function startTraining() {
     const epochs = Number(document.getElementById("train-epochs").value || 25);
     const runYolo = document.getElementById("toggle-run-yolo").checked;
-    try {
-      const res = await QCApp.apiFetch("/api/training/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ product_id: "GENERAL", epochs, run_yolo: runYolo }),
-      });
-      if (!res.started) {
-        QCApp.showToast(res.message || "ยังไม่สามารถเริ่มเทรนได้", "warning", 4500);
-        return;
+
+    if (usePythonBackend) {
+      try {
+        const res = await QCApp.apiFetch("/api/training/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ product_id: "GENERAL", epochs, run_yolo: runYolo }),
+        });
+        if (!res.started) {
+          QCApp.showToast(res.message || "ยังไม่สามารถเริ่มเทรนได้", "warning", 4500);
+          return;
+        }
+        QCApp.showToast(res.message, "success");
+        pollTrainingStatus();
+      } catch (err) {
+        QCApp.showToast(err.message, "error", 5000);
       }
-      QCApp.showToast(res.message, "success");
-      pollTrainingStatus();
+      return;
+    }
+
+    // Standalone Vercel + Supabase Cloud Training (runs directly on phone!)
+    const samples = await QCApp.cloudListTrainingSamples();
+    const minImgs = Number(document.getElementById("set-min-train")?.value || 10);
+    if (samples.length < minImgs) {
+      QCApp.showToast(`ต้องมีภาพตัวอย่างอย่างน้อย ${minImgs} ภาพก่อนเริ่มเทรน (ปัจจุบันมี ${samples.length} ภาพ)`, "warning", 4500);
+      return;
+    }
+
+    const btn = document.getElementById("btn-start-training");
+    btn.disabled = true;
+    try {
+      updateTrainingUI({
+        status: "running",
+        progress: 10,
+        stage: "Extracting Scale-Invariant Features",
+        message: `กำลังเทรนโมเดลจากภาพจริง ${samples.length} ภาพบนมือถือ...`,
+      });
+
+      const model = await QCBrowserVision.trainFromSamples(samples, (pct, msg) => {
+        updateTrainingUI({
+          status: "running",
+          progress: pct,
+          stage: "Training Cloud Vision Model",
+          message: msg,
+        });
+      });
+
+      const { synced } = await QCApp.cloudSaveBrowserModel(model);
+      updateTrainingUI({
+        status: "completed",
+        progress: 100,
+        stage: "Supabase Vision Model Ready",
+        message: `เทรนโมเดลสำเร็จจาก ${model.sample_count} ภาพ (${model.ok_templates.length} OK Template, ${model.defect_prototypes.length} จุดเสีย)${
+          synced ? " · บันทึกขึ้น Supabase แล้ว" : ""
+        }`,
+      });
+      QCApp.showToast("เทรนโมเดลสำเร็จ! พร้อมใช้งานตรวจชิ้นงานในหน้า Inspect แล้ว", "success", 4500);
+      QCLayout.refreshStatusPills();
     } catch (err) {
+      updateTrainingUI({ status: "failed", progress: 0, stage: "Failed", message: err.message });
       QCApp.showToast(err.message, "error", 5000);
+    } finally {
+      btn.disabled = false;
     }
   }
 
   async function loadTrainingStatus() {
-    try {
-      const st = await QCApp.apiFetch("/api/training/status");
-      updateTrainingUI(st);
-      if (st.status === "running") pollTrainingStatus();
-    } catch {
-      // ignore if offline
+    if (usePythonBackend) {
+      try {
+        const st = await QCApp.apiFetch("/api/training/status");
+        updateTrainingUI(st);
+        if (st.status === "running") pollTrainingStatus();
+        return;
+      } catch {
+        // fall through
+      }
     }
+
+    const model = await QCApp.cloudGetBrowserModel();
+    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    updateTrainingUI({
+      status: "idle",
+      yolo_ready: false,
+      reference_ready: ready,
+      message: ready
+        ? `โมเดลพร้อมใช้งานแล้ว (เทรนจาก ${model.sample_count} ภาพ · ${model.ok_templates?.length || 0} OK Templates, ${model.defect_prototypes?.length || 0} จุดตำหนิ) — สามารถไปที่หน้า Inspect เพื่อถ่ายตรวจได้เลย`
+        : "เพิ่มภาพตัวอย่างให้ครบ 10 ภาพด้านล่าง แล้วกด 'เริ่มเทรนโมเดล' (ทำงานได้ทันทีบน Vercel + Supabase โดยไม่ต้องเปิดคอมพิวเตอร์)",
+    });
   }
 
   function pollTrainingStatus() {
@@ -410,7 +517,7 @@
       const readyLabel = st.yolo_ready
         ? "YOLO best.pt พร้อมใช้งาน"
         : st.reference_ready
-        ? "Scale-Invariant Reference Model พร้อมใช้งาน"
+        ? "Scale-Invariant Model พร้อมใช้งาน (Supabase)"
         : "ยังไม่ได้เทรนโมเดล";
       box.className = st.yolo_ready || st.reference_ready ? "alert alert-success" : "alert alert-info";
       stage.textContent = `สถานะโมเดล: ${readyLabel}`;
@@ -422,6 +529,11 @@
   async function uploadWeightsFile(e) {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
+    if (!usePythonBackend) {
+      QCApp.showToast("ไฟล์ .pt ของ YOLO ใช้ได้เมื่อเชื่อมต่อ Python Backend — บน Vercel ให้ใช้ปุ่ม 'เทรนโมเดล 10 ภาพ' ด้านบนแทนครับ", "warning", 5500);
+      e.target.value = "";
+      return;
+    }
     const fd = new FormData();
     fd.append("file", file);
     try {
@@ -436,7 +548,7 @@
   }
 
   // ------------------------------------------------------------------
-  // PRODUCTS CRUD
+  // PRODUCTS CRUD (Dual-Mode: FastAPI or Supabase Cloud)
   // ------------------------------------------------------------------
   function bindProductsForm() {
     document.getElementById("product-form").addEventListener("submit", async (e) => {
@@ -455,18 +567,22 @@
         defect_only_mode: document.getElementById("prod-defect-only").checked,
       };
       try {
-        if (dbId) {
-          await QCApp.apiFetch(`/api/products/${dbId}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          });
+        if (usePythonBackend) {
+          if (dbId) {
+            await QCApp.apiFetch(`/api/products/${dbId}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+          } else {
+            await QCApp.apiFetch("/api/products", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+          }
         } else {
-          await QCApp.apiFetch("/api/products", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          });
+          await QCApp.cloudSaveProduct(payload, dbId || null);
         }
         QCApp.showToast("บันทึกมาตรฐานชิ้นงานสำเร็จ", "success");
         resetProductForm();
@@ -495,8 +611,13 @@
   async function loadProducts() {
     const list = document.getElementById("products-list");
     try {
-      const data = await QCApp.apiFetch("/api/products");
-      const items = data.items || [];
+      let items = [];
+      if (usePythonBackend) {
+        const data = await QCApp.apiFetch("/api/products");
+        items = data.items || [];
+      } else {
+        items = await QCApp.cloudListProducts();
+      }
       window._cachedProducts = items;
       if (!items.length) {
         list.innerHTML = `<div class="form-hint">ยังไม่มีมาตรฐานชิ้นงาน — เพิ่มมาตรฐานใหม่ด้านบน</div>`;
@@ -510,11 +631,11 @@
               <div class="list-title">${QCApp.escapeHtml(p.product_id)} · ${QCApp.escapeHtml(p.product_name)}</div>
               <div class="list-sub">
                 PN: ${QCApp.escapeHtml(p.part_number || "-")} · Material: ${QCApp.escapeHtml(p.material || "-")} ·
-                ${p.defect_only_mode ? "Defect-Only Mode" : `Std: ${p.standard_width_mm ?? "-"}×${p.standard_height_mm ?? "-"} mm (±${p.tolerance_mm} mm)`}
+                ${p.defect_only_mode !== false ? "Defect-Only Mode" : `Std: ${p.standard_width_mm ?? "-"}×${p.standard_height_mm ?? "-"} mm (±${p.tolerance_mm} mm)`}
               </div>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="window._editProduct(${p.id})">แก้ไข</button>
-            <button type="button" class="btn btn-danger-outline btn-sm" onclick="window._deleteProduct(${p.id})">ลบ</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="window._editProduct('${p.id}')">แก้ไข</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" onclick="window._deleteProduct('${p.id}')">ลบ</button>
           </div>`
         )
         .join("");
@@ -524,7 +645,7 @@
   }
 
   window._editProduct = (id) => {
-    const p = (window._cachedProducts || []).find((x) => x.id === id);
+    const p = (window._cachedProducts || []).find((x) => String(x.id) === String(id));
     if (!p) return;
     document.getElementById("prod-db-id").value = p.id;
     document.getElementById("prod-id").value = p.product_id || "";
@@ -536,13 +657,17 @@
     document.getElementById("prod-height").value = p.standard_height_mm ?? "";
     document.getElementById("prod-tol").value = p.tolerance_mm ?? 2.0;
     document.getElementById("prod-ppm").value = p.pixels_per_mm ?? 0;
-    document.getElementById("prod-defect-only").checked = Boolean(p.defect_only_mode);
+    document.getElementById("prod-defect-only").checked = Boolean(p.defect_only_mode ?? true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   window._deleteProduct = async (id) => {
     try {
-      await QCApp.apiFetch(`/api/products/${id}`, { method: "DELETE" });
+      if (usePythonBackend) {
+        await QCApp.apiFetch(`/api/products/${id}`, { method: "DELETE" });
+      } else {
+        await QCApp.cloudDeleteProduct(id);
+      }
       QCApp.showToast("ลบมาตรฐานชิ้นงานแล้ว", "success");
       await loadProducts();
     } catch (err) {
@@ -583,12 +708,17 @@
         camera_resolution: document.getElementById("set-camera-res").value,
       };
       try {
-        await QCApp.apiFetch("/api/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ settings }),
-        });
+        if (usePythonBackend) {
+          await QCApp.apiFetch("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ settings }),
+          });
+        } else {
+          await QCApp.cloudSaveSettings(settings);
+        }
         QCApp.showToast("บันทึกการตั้งค่าระบบสำเร็จ", "success");
+        await loadSettings();
         QCLayout.refreshStatusPills();
       } catch (err) {
         QCApp.showToast(err.message, "error");
@@ -598,7 +728,7 @@
 
   async function loadSettings() {
     try {
-      const data = await QCApp.apiFetch("/api/settings");
+      const data = usePythonBackend ? await QCApp.apiFetch("/api/settings") : await QCApp.cloudGetSettings();
       const s = data.settings || {};
       const models = data.models || [];
       const modelSel = document.getElementById("set-active-model");
@@ -627,7 +757,6 @@
       document.getElementById("set-camera-mode").value = s.camera_facing_mode || "environment";
       document.getElementById("set-camera-res").value = s.camera_resolution || "1280x720";
 
-      // Update defect dropdown in Trainer with current defect classes
       if (data.defect_classes && data.defect_classes.length) {
         const clsSel = document.getElementById("train-defect-class");
         clsSel.innerHTML = data.defect_classes
@@ -635,7 +764,7 @@
           .join("");
       }
     } catch {
-      // offline
+      // ignore
     }
   }
 
@@ -654,17 +783,7 @@
       const sKey = document.getElementById("conn-sb-key").value.trim();
       QCApp.setBackendUrl(bUrl);
       QCApp.setSupabaseConfig(sUrl, sKey);
-      try {
-        await QCApp.apiFetch("/api/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            settings: { supabase_url: sUrl, supabase_publishable_key: sKey, supabase_sync_enabled: "true" },
-          }),
-        });
-      } catch {
-        // local storage already saved
-      }
+      usePythonBackend = Boolean(bUrl);
       QCApp.showToast("บันทึกการตั้งค่าการเชื่อมต่อแล้ว", "success");
       QCLayout.refreshStatusPills();
     });
@@ -672,13 +791,18 @@
     document.getElementById("btn-test-backend").addEventListener("click", async () => {
       const box = document.getElementById("conn-test-result");
       box.classList.remove("hidden");
+      if (!QCApp.hasPythonBackend()) {
+        box.className = "alert alert-info";
+        box.textContent = "กำลังใช้งานโหมด Supabase Cloud (ไม่ต้องต่อ Python Backend ก็เทรน 10 ภาพและตรวจชิ้นงานได้ทันที)";
+        return;
+      }
       try {
         const st = await QCApp.apiFetch("/api/system/status?check_supabase=true");
         box.className = "alert alert-success";
-        box.textContent = `Backend Online (${st.backend}, OpenCV ${st.opencv_version}) · Model Ready: ${st.model_ready ? "YES" : "NO"}`;
+        box.textContent = `Python Backend Online (${st.backend}, OpenCV ${st.opencv_version}) · Model Ready: ${st.model_ready ? "YES" : "NO"}`;
       } catch (err) {
-        box.className = "alert alert-danger";
-        box.textContent = `ไม่สามารถเชื่อมต่อ Backend ได้: ${err.message}`;
+        box.className = "alert alert-warning";
+        box.textContent = `เชื่อมต่อ Python Backend ไม่ได้ (${err.message}) — ระบบจะใช้โหมด Supabase Cloud แทนอัตโนมัติ`;
       }
     });
 
@@ -686,12 +810,13 @@
       const box = document.getElementById("conn-test-result");
       box.classList.remove("hidden");
       try {
-        await QCApp.supabaseRequest("inspection_records", "?select=id&limit=1");
+        await QCApp.supabaseRequest("inspection_records", "?select=inspection_code,detections&limit=1");
+        await QCApp.supabaseRequest("training_samples", "?select=id,image_data_url,annotations&limit=1");
         box.className = "alert alert-success";
-        box.textContent = "เชื่อมต่อ Supabase สำเร็จ และตารางพร้อมใช้งานแล้ว!";
+        box.textContent = "เชื่อมต่อ Supabase สำเร็จ! ตารางและคอลัมน์ทั้งหมดพร้อมใช้งาน 100%";
       } catch (err) {
         box.className = "alert alert-warning";
-        box.textContent = `Supabase Response: ${err.message} (หากยังไม่ได้สร้างตาราง ให้รันไฟล์ supabase/schema.sql ใน Supabase SQL Editor)`;
+        box.textContent = `Supabase เชื่อมต่อได้แล้ว แต่ยังขาดคอลัมน์บางส่วน (${err.message}) — กรุณารันไฟล์ supabase/schema.sql ใน Supabase SQL Editor 1 ครั้ง`;
       }
     });
   }

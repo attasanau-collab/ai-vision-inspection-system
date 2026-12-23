@@ -1,5 +1,5 @@
 /**
- * History Page Controller (history.html)
+ * History Page Controller (history.html) — Dual-Mode (FastAPI or Supabase Cloud).
  */
 
 (() => {
@@ -43,50 +43,57 @@
   }
 
   async function loadHistory() {
-    const search = document.getElementById("filter-search").value.trim();
+    const search = document.getElementById("filter-search").value.trim().toLowerCase();
     const dateFrom = document.getElementById("filter-date-from").value;
     const dateTo = document.getElementById("filter-date-to").value;
 
-    const params = new URLSearchParams();
-    if (selectedDecision) params.set("decision", selectedDecision);
-    if (search) params.set("search", search);
-    if (dateFrom) params.set("date_from", dateFrom);
-    if (dateTo) params.set("date_to", dateTo);
-
-    try {
-      const data = await QCApp.apiFetch(`/api/inspection/history?${params.toString()}`);
-      renderList(data.items || [], data.total || 0);
-    } catch {
-      // Fallback to Supabase Cloud
+    if (QCApp.hasPythonBackend()) {
       try {
-        let q = "?select=*&order=created_at.desc&limit=100";
-        if (selectedDecision) q += `&decision=eq.${encodeURIComponent(selectedDecision)}`;
-        if (search) q += `&product_id=ilike.*${encodeURIComponent(search)}*`;
-        const rows = await QCApp.supabaseRequest("inspection_records", q);
-        const mapped = (rows || []).map((r) => ({
-          id: r.inspection_code || r.id,
-          inspection_code: r.inspection_code || String(r.id),
-          product_id: r.product_id || "",
-          product_name: r.product_name || "",
-          decision: r.decision || "REVIEW",
-          defect_count: r.defect_count || 0,
-          defect_types: Array.isArray(r.detections)
-            ? [...new Set(r.detections.filter((d) => d.status_tag !== "OK").map((d) => d.class_name))]
-            : [],
-          annotated_image_url: r.annotated_image_url || "",
-          created_at: r.created_at,
-        }));
-        renderList(mapped, mapped.length);
+        const params = new URLSearchParams();
+        if (selectedDecision) params.set("decision", selectedDecision);
+        if (search) params.set("search", search);
+        if (dateFrom) params.set("date_from", dateFrom);
+        if (dateTo) params.set("date_to", dateTo);
+        const data = await QCApp.apiFetch(`/api/inspection/history?${params.toString()}`);
+        renderList(data.items || [], data.total || 0);
+        return;
       } catch {
-        renderList([], 0);
+        // fall through to Supabase Cloud
       }
     }
+
+    const rows = await QCApp.cloudListInspections();
+    const filtered = rows
+      .filter((r) => {
+        if (selectedDecision && r.decision !== selectedDecision) return false;
+        const dStr = String(r.created_at || "").slice(0, 10);
+        if (dateFrom && dStr < dateFrom) return false;
+        if (dateTo && dStr > dateTo) return false;
+        if (search) {
+          const hay = `${r.inspection_code || ""} ${r.product_id || ""} ${r.product_name || ""} ${r.part_number || ""}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      })
+      .map((r) => ({
+        id: r.id || r.inspection_code,
+        inspection_code: r.inspection_code || String(r.id),
+        product_id: r.product_id || "",
+        product_name: r.product_name || "",
+        decision: r.decision || "REVIEW",
+        defect_count: r.defect_count || 0,
+        defect_types: Array.isArray(r.detections)
+          ? [...new Set(r.detections.filter((d) => d.status_tag !== "OK").map((d) => d.class_name))]
+          : [],
+        annotated_image_url: r.annotated_image_url || "",
+        created_at: r.created_at,
+      }));
+    renderList(filtered, filtered.length);
   }
 
   function renderList(items, total) {
     document.getElementById("history-count-badge").textContent = `${total} Records`;
     const list = document.getElementById("history-list");
-
     if (!items.length) {
       list.innerHTML = `<div class="form-hint" style="text-align:center;padding:30px 12px;">ไม่พบประวัติการตรวจสอบตามเงื่อนไขที่เลือก</div>`;
       return;

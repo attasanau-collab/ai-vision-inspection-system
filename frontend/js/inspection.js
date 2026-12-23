@@ -1,9 +1,9 @@
 /**
  * Inspection Page Controller (inspection.html)
  * - Real Web MediaDevices API with rear camera (facingMode: environment)
- * - iOS Safari & Android Chrome compatible (playsinline, muted, HTTPS detection + Gallery/Native camera fallback)
- * - Multi-angle image attachments
- * - Runs full 5-step FastAPI YOLO + OpenCV + 10-Point Verification pipeline
+ * - Works seamlessly in BOTH:
+ *     1) Python FastAPI YOLO + OpenCV mode (when Backend URL / local server is active)
+ *     2) Standalone Vercel + Supabase Cloud Mode (runs Scale-Invariant Mobile Vision right on the phone!)
  */
 
 (() => {
@@ -11,6 +11,7 @@
   let capturedFile = null;
   let extraFiles = [];
   let savedProducts = [];
+  let usePythonBackend = false;
 
   document.addEventListener("DOMContentLoaded", async () => {
     QCLayout.mount("inspect");
@@ -19,19 +20,36 @@
   });
 
   async function loadInitialState() {
-    try {
-      const [status, prodRes] = await Promise.all([
-        QCApp.apiFetch("/api/system/status"),
-        QCApp.apiFetch("/api/products"),
-      ]);
-      if (!status.model_ready) {
-        document.getElementById("inspect-model-warning").classList.remove("hidden");
+    if (QCApp.hasPythonBackend()) {
+      try {
+        const [status, prodRes] = await Promise.all([
+          QCApp.apiFetch("/api/system/status"),
+          QCApp.apiFetch("/api/products"),
+        ]);
+        usePythonBackend = true;
+        if (!status.model_ready) {
+          document.getElementById("inspect-model-warning").classList.remove("hidden");
+        }
+        savedProducts = prodRes.items || [];
+        populateProducts(savedProducts);
+        return;
+      } catch {
+        usePythonBackend = false;
       }
-      savedProducts = prodRes.items || [];
-      populateProducts(savedProducts);
-    } catch {
+    }
+
+    // Standalone Supabase Cloud Mode
+    usePythonBackend = false;
+    const [model, prods] = await Promise.all([
+      QCApp.cloudGetBrowserModel(),
+      QCApp.cloudListProducts(),
+    ]);
+    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    if (!ready) {
       document.getElementById("inspect-model-warning").classList.remove("hidden");
     }
+    savedProducts = prods || [];
+    populateProducts(savedProducts);
   }
 
   function populateProducts(items) {
@@ -76,7 +94,7 @@
         document.getElementById("input-product-name").value = found.product_name || "";
         document.getElementById("input-material").value = found.material || "";
         document.getElementById("input-work-order").value = found.work_order || "";
-        document.getElementById("toggle-defect-only").checked = Boolean(found.defect_only_mode);
+        document.getElementById("toggle-defect-only").checked = Boolean(found.defect_only_mode ?? true);
       }
     });
 
@@ -113,25 +131,23 @@
     stopCameraStream();
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      const isSecure = window.isSecureContext;
       showCameraError(
-        isSecure
+        window.isSecureContext
           ? "เบราว์เซอร์นี้ไม่รองรับ Web Camera API — กรุณากดปุ่ม 'กล้องมือถือ (Native)' หรือ 'เลือกจาก Gallery' แทน"
-          : "เบราว์เซอร์มือถือบังคับให้ใช้ HTTPS หรือ localhost สำหรับเปิดกล้องสด — กรุณาเปิดผ่าน Vercel (HTTPS) หรือกดปุ่ม 'กล้องมือถือ (Native)' / 'เลือกจาก Gallery' แทน"
+          : "เบราว์เซอร์มือถือต้องใช้ HTTPS สำหรับเปิดกล้องสด — กรุณาเปิดผ่าน Vercel (HTTPS) หรือกด 'กล้องมือถือ (Native)' แทน"
       );
       return;
     }
 
     try {
-      const constraints = {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: "environment" },
           width: { ideal: 1280 },
           height: { ideal: 960 },
         },
         audio: false,
-      };
-      mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+      });
       const video = document.getElementById("camera-video");
       video.srcObject = mediaStream;
       await video.play();
@@ -170,8 +186,7 @@
     const canvas = document.getElementById("capture-canvas");
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
 
     canvas.toBlob(
       (blob) => {
@@ -267,28 +282,57 @@
     const btn = document.getElementById("btn-run-inspection");
     const origHtml = btn.innerHTML;
     btn.disabled = true;
-    btn.innerHTML = `<span class="spinner"></span><span>กำลังประมวลผล YOLO + OpenCV...</span>`;
+    btn.innerHTML = `<span class="spinner"></span><span>กำลังตรวจสอบและวิเคราะห์ภาพ...</span>`;
+
+    const productInfo = {
+      product_id: document.getElementById("input-product-id").value.trim(),
+      part_number: document.getElementById("input-part-number").value.trim(),
+      product_name: document.getElementById("input-product-name").value.trim(),
+      material: document.getElementById("input-material").value.trim(),
+      work_order: document.getElementById("input-work-order").value.trim(),
+    };
+    const defectOnly = document.getElementById("toggle-defect-only").checked;
 
     try {
-      const fd = new FormData();
-      fd.append("file", capturedFile);
-      for (const ef of extraFiles) {
-        fd.append("extra_files", ef);
-      }
-      fd.append("product_id", document.getElementById("input-product-id").value.trim());
-      fd.append("part_number", document.getElementById("input-part-number").value.trim());
-      fd.append("product_name", document.getElementById("input-product-name").value.trim());
-      fd.append("material", document.getElementById("input-material").value.trim());
-      fd.append("work_order", document.getElementById("input-work-order").value.trim());
-      fd.append("defect_only_mode", document.getElementById("toggle-defect-only").checked ? "true" : "false");
+      let result = null;
+      if (usePythonBackend) {
+        const fd = new FormData();
+        fd.append("file", capturedFile);
+        for (const ef of extraFiles) fd.append("extra_files", ef);
+        fd.append("product_id", productInfo.product_id);
+        fd.append("part_number", productInfo.part_number);
+        fd.append("product_name", productInfo.product_name);
+        fd.append("material", productInfo.material);
+        fd.append("work_order", productInfo.work_order);
+        fd.append("defect_only_mode", defectOnly ? "true" : "false");
 
-      const result = await QCApp.apiFetch("/api/inspection/run", {
-        method: "POST",
-        body: fd,
-      });
+        result = await QCApp.apiFetch("/api/inspection/run", {
+          method: "POST",
+          body: fd,
+        });
+      } else {
+        // Standalone Mobile Vision + Supabase Cloud Mode
+        const [model, settingsBundle] = await Promise.all([
+          QCApp.cloudGetBrowserModel(),
+          QCApp.cloudGetSettings(),
+        ]);
+        const prodStd = savedProducts.find((p) => p.product_id === productInfo.product_id) || null;
+        const computed = await QCBrowserVision.inspectImage(
+          capturedFile,
+          productInfo,
+          prodStd,
+          model,
+          settingsBundle.settings,
+          defectOnly
+        );
+        result = await QCApp.cloudSaveInspection(computed);
+      }
 
       renderInlineResult(result);
-      QCApp.showToast(`ตรวจสอบเสร็จสิ้น: ${result.decision}`, result.decision === "OK" ? "success" : result.decision === "NG" ? "error" : "warning");
+      QCApp.showToast(
+        `ตรวจสอบเสร็จสิ้น: ${result.decision}${result.synced_supabase ? " (บันทึก Supabase แล้ว)" : ""}`,
+        result.decision === "OK" ? "success" : result.decision === "NG" ? "error" : "warning"
+      );
     } catch (err) {
       QCApp.showToast(err.message || "เกิดข้อผิดพลาดในการตรวจสอบ", "error", 5000);
     } finally {
@@ -308,7 +352,8 @@
     document.getElementById("inline-reason").textContent = res.decision_reason || "";
     document.getElementById("inline-defect-count").textContent = res.defect_count;
 
-    document.getElementById("btn-view-full-report").href = `result.html?id=${encodeURIComponent(res.id)}`;
+    const targetId = res.id || res.inspection_code;
+    document.getElementById("btn-view-full-report").href = `result.html?id=${encodeURIComponent(targetId)}`;
 
     const annImg = document.getElementById("result-annotated-img");
     const origImg = document.getElementById("result-original-img");
@@ -335,7 +380,7 @@
           <div>${
             res.model_ready
               ? "ไม่พบ Bounding Box ในภาพนี้"
-              : "ยังไม่ได้เทรนโมเดลตรวจจับตำหนิ — กรุณาเทรน 10 ภาพในหน้า Settings เพื่อแสดงกรอบสีเขียว (OK) และกรอบสีแดง (NOK)"
+              : "ยังไม่ได้เทรนโมเดลตรวจจับตำหนิ — กรุณาไปที่หน้า Settings -> เทรนโมเดล (10 ภาพ) เพื่อสอนจุดดี (OK) และจุดเสีย (NOK)"
           }</div>
         </div>`;
     } else {

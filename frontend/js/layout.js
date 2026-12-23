@@ -1,5 +1,6 @@
 /**
  * Shared Navigation Shell (Mobile Bottom Nav + Desktop Sidebar) + Live System Status Pill.
+ * Supports both Python FastAPI Backend mode and Standalone Vercel + Supabase Cloud mode.
  */
 
 window.QCLayout = (() => {
@@ -20,7 +21,7 @@ window.QCLayout = (() => {
           </div>
           <div>
             <div class="sidebar-brand-title">QC Inspection</div>
-            <div class="sidebar-brand-sub">YOLO + OpenCV System</div>
+            <div class="sidebar-brand-sub">YOLO · OpenCV · Supabase</div>
           </div>
         </div>
         <nav class="sidebar-nav">
@@ -35,7 +36,7 @@ window.QCLayout = (() => {
         <div class="sidebar-footer" id="sidebar-status-box">
           <div style="display:flex;align-items:center;gap:7px;">
             <span class="status-dot warn" id="sb-backend-dot"></span>
-            <span id="sb-backend-text">Checking backend...</span>
+            <span id="sb-backend-text">Checking engine...</span>
           </div>
           <div style="display:flex;align-items:center;gap:7px;">
             <span class="status-dot warn" id="sb-model-dot"></span>
@@ -70,34 +71,47 @@ window.QCLayout = (() => {
     const mText = document.getElementById("sb-model-text");
     const headerPill = document.getElementById("header-status-pill");
 
-    try {
-      const st = await QCApp.apiFetch("/api/system/status");
-      if (bDot) bDot.className = "status-dot online";
-      if (bText) bText.textContent = "Backend: Connected";
-      if (mDot) mDot.className = st.model_ready ? "status-dot online" : "status-dot warn";
-      if (mText) {
-        mText.textContent = st.model_ready
-          ? (st.yolo_ready ? `Model: ${st.active_model}` : `Model: 10-Img Ref (${st.reference_sample_count})`)
-          : "Model: Not Trained";
+    if (QCApp.hasPythonBackend()) {
+      try {
+        const st = await QCApp.apiFetch("/api/system/status");
+        if (bDot) bDot.className = "status-dot online";
+        if (bText) bText.textContent = "Python YOLO + Supabase";
+        if (mDot) mDot.className = st.model_ready ? "status-dot online" : "status-dot warn";
+        if (mText) {
+          mText.textContent = st.model_ready
+            ? st.yolo_ready
+              ? `Model: ${st.active_model}`
+              : `Model: 10-Img Ref (${st.reference_sample_count})`
+            : "Model: Not Trained";
+        }
+        if (headerPill) {
+          headerPill.className = `badge ${st.model_ready ? "badge-ok" : "badge-review"}`;
+          headerPill.innerHTML = `<span class="status-dot ${st.model_ready ? "online" : "warn"}"></span>${
+            st.model_ready ? "Model Ready" : "Model Not Ready"
+          }`;
+        }
+        return { mode: "python", ...st };
+      } catch {
+        // fall through to Supabase Cloud mode
       }
-      if (headerPill) {
-        headerPill.className = `badge ${st.model_ready ? "badge-ok" : "badge-review"}`;
-        headerPill.innerHTML = `<span class="status-dot ${st.model_ready ? "online" : "warn"}"></span>${
-          st.model_ready ? "Model Ready" : "Model Not Ready"
-        }`;
-      }
-      return st;
-    } catch {
-      if (bDot) bDot.className = "status-dot offline";
-      if (bText) bText.textContent = "Backend: Offline";
-      if (mDot) mDot.className = "status-dot offline";
-      if (mText) mText.textContent = "Cloud Read-Only Mode";
-      if (headerPill) {
-        headerPill.className = "badge badge-neutral";
-        headerPill.innerHTML = `<span class="status-dot offline"></span>Backend Offline`;
-      }
-      return null;
     }
+
+    // Standalone Vercel + Supabase Cloud Mode
+    const model = await QCApp.cloudGetBrowserModel();
+    const ready = Boolean(model && (model.ok_templates?.length || model.defect_prototypes?.length));
+    if (bDot) bDot.className = "status-dot online";
+    if (bText) bText.textContent = "Supabase Cloud Mode";
+    if (mDot) mDot.className = ready ? "status-dot online" : "status-dot warn";
+    if (mText) {
+      mText.textContent = ready ? `Cloud Model (${model.sample_count} imgs)` : "Model: Not Trained (0/10)";
+    }
+    if (headerPill) {
+      headerPill.className = `badge ${ready ? "badge-ok" : "badge-review"}`;
+      headerPill.innerHTML = `<span class="status-dot ${ready ? "online" : "warn"}"></span>${
+        ready ? "Supabase · Ready" : "Train 10 Photos"
+      }`;
+    }
+    return { mode: "supabase", model_ready: ready, model };
   }
 
   return { mount, refreshStatusPills };

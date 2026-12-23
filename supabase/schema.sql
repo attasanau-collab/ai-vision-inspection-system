@@ -2,6 +2,7 @@
 -- Mobile Quality Inspection System — Supabase PostgreSQL Schema
 -- Run this SQL once in Supabase SQL Editor:
 -- https://supabase.com/dashboard/project/jjcatkhlwxvdnsrifkxp/sql/new
+-- Safe to re-run (CREATE TABLE IF NOT EXISTS + ALTER TABLE ADD COLUMN IF NOT EXISTS)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS public.products (
@@ -58,41 +59,18 @@ CREATE TABLE IF NOT EXISTS public.training_samples (
     product_id TEXT NOT NULL DEFAULT 'GENERAL',
     sample_type TEXT NOT NULL DEFAULT 'NG',
     image_name TEXT NOT NULL DEFAULT '',
+    image_data_url TEXT NOT NULL DEFAULT '',
+    image_width INTEGER NOT NULL DEFAULT 0,
+    image_height INTEGER NOT NULL DEFAULT 0,
     annotations JSONB NOT NULL DEFAULT '[]'::jsonb,
     notes TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Enable Row Level Security (RLS) so the Publishable Key works safely
-ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.inspection_records ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.system_settings ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.training_samples ENABLE ROW LEVEL SECURITY;
-
--- Policies for publishable key (anon / authenticated)
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'products' AND policyname = 'products_public_all') THEN
-        CREATE POLICY products_public_all ON public.products FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'inspection_records' AND policyname = 'inspection_records_public_all') THEN
-        CREATE POLICY inspection_records_public_all ON public.inspection_records FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'system_settings' AND policyname = 'system_settings_public_all') THEN
-        CREATE POLICY system_settings_public_all ON public.system_settings FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'training_samples' AND policyname = 'training_samples_public_all') THEN
-        CREATE POLICY training_samples_public_all ON public.training_samples FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-    END IF;
-END $$;
-
--- Helpful indexes for History filtering
-CREATE INDEX IF NOT EXISTS idx_inspection_records_created_at ON public.inspection_records (created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_inspection_records_decision ON public.inspection_records (decision);
-CREATE INDEX IF NOT EXISTS idx_inspection_records_product_id ON public.inspection_records (product_id);
-
--- Idempotent column upgrades in case tables already existed from an earlier version
+-- Safe column upgrades for pre-existing tables
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS product_id TEXT;
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS part_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS product_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS material TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS work_order TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS standard_width_mm DOUBLE PRECISION;
@@ -101,9 +79,11 @@ ALTER TABLE public.products ADD COLUMN IF NOT EXISTS tolerance_mm DOUBLE PRECISI
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS pixels_per_mm DOUBLE PRECISION DEFAULT 0.0;
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS inspection_code TEXT;
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS product_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS part_number TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS product_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS material TEXT NOT NULL DEFAULT '';
@@ -123,5 +103,51 @@ ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS measurement JSONB
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS verifications JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS processing_time_ms DOUBLE PRECISION NOT NULL DEFAULT 0.0;
 ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_inspection_records_code ON public.inspection_records (inspection_code);
+ALTER TABLE public.inspection_records ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS setting_key TEXT;
+ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS setting_value TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS product_id TEXT NOT NULL DEFAULT 'GENERAL';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS sample_type TEXT NOT NULL DEFAULT 'NG';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS image_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS image_data_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS image_width INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS image_height INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS annotations JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+-- Unique constraints & indexes for upsert and filtering
 CREATE UNIQUE INDEX IF NOT EXISTS uq_products_product_id ON public.products (product_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_inspection_records_code ON public.inspection_records (inspection_code);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_system_settings_key ON public.system_settings (setting_key);
+CREATE INDEX IF NOT EXISTS idx_inspection_records_created_at ON public.inspection_records (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inspection_records_decision ON public.inspection_records (decision);
+CREATE INDEX IF NOT EXISTS idx_inspection_records_product_id ON public.inspection_records (product_id);
+
+-- Row Level Security (RLS) so the Publishable Key works safely from mobile browsers
+ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.inspection_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.system_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.training_samples ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'products' AND policyname = 'products_public_all') THEN
+        CREATE POLICY products_public_all ON public.products FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'inspection_records' AND policyname = 'inspection_records_public_all') THEN
+        CREATE POLICY inspection_records_public_all ON public.inspection_records FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'system_settings' AND policyname = 'system_settings_public_all') THEN
+        CREATE POLICY system_settings_public_all ON public.system_settings FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'training_samples' AND policyname = 'training_samples_public_all') THEN
+        CREATE POLICY training_samples_public_all ON public.training_samples FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+END $$;
+
+-- Reload PostgREST schema cache immediately
+NOTIFY pgrst, 'reload schema';
