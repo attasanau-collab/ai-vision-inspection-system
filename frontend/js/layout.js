@@ -101,7 +101,7 @@ window.QCLayout = (() => {
       bottomNav.innerHTML = NAV_ITEMS.map(
         (n) => `
         <a href="${n.href}" class="${n.key === navActiveKey ? "active" : ""}">
-          <i data-lucide="${n.icon}"></i>
+          <span class="nav-icon-pill"><i data-lucide="${n.icon}"></i></span>
           <span>${n.label}</span>
         </a>`
       ).join("");
