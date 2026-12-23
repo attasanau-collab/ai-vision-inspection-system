@@ -585,12 +585,14 @@
       msg.textContent = st.message;
       barWrap.classList.add("hidden");
     } else {
-      const readyLabel = st.yolo_ready
+      const readyLabel = st.patchcore_ready
+        ? "PatchCore (wide_resnet50_2 · anomalib) พร้อมใช้งาน"
+        : st.yolo_ready
         ? "YOLO best.pt พร้อมใช้งาน"
         : st.reference_ready
-        ? "Scale-Invariant Model พร้อมใช้งาน (Supabase)"
+        ? "PatchCore Mobile พร้อมใช้งาน (Supabase)"
         : "ยังไม่ได้เทรนโมเดล";
-      box.className = st.yolo_ready || st.reference_ready ? "alert alert-success" : "alert alert-info";
+      box.className = st.patchcore_ready || st.yolo_ready || st.reference_ready ? "alert alert-success" : "alert alert-info";
       stage.textContent = `สถานะโมเดล: ${readyLabel}`;
       msg.textContent = st.message;
       barWrap.classList.add("hidden");

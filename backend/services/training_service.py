@@ -28,6 +28,7 @@ from backend.database import (
     utc_now_iso,
 )
 from .opencv_processor import REFERENCE_PROFILE_PATH, opencv_processor
+from .patchcore_detector import patchcore_detector
 from .yolo_detector import yolo_detector
 
 logger = logging.getLogger(__name__)
@@ -55,10 +56,16 @@ class TrainingService:
             state = dict(self._state)
         conn = get_connection()
         row = conn.execute("SELECT COUNT(*) AS cnt FROM training_samples").fetchone()
+        ok_row = conn.execute("SELECT COUNT(*) AS cnt FROM training_samples WHERE UPPER(sample_type) = 'OK'").fetchone()
         conn.close()
         state["sample_count"] = int(row["cnt"]) if row else 0
+        state["ok_sample_count"] = int(ok_row["cnt"]) if ok_row else 0
+        pc_ready, _ = patchcore_detector.is_ready()
         yolo_ready, _ = yolo_detector.is_model_ready("best.pt")
         ref_ready, _ = opencv_processor.has_reference_profile()
+        state["patchcore_ready"] = pc_ready
+        state["backbone"] = patchcore_detector.backbone
+        state["anomalib_version"] = patchcore_detector.anomalib_version
         state["yolo_ready"] = yolo_ready
         state["reference_ready"] = ref_ready
         return state
@@ -91,21 +98,23 @@ class TrainingService:
         conn.close()
 
         samples = [dict(r) for r in rows]
-        if len(samples) < min_images:
+        ok_samples = [s for s in samples if str(s.get("sample_type", "")).upper() == "OK"]
+        if len(ok_samples) < 2:
             return {
                 "started": False,
-                "message": f"ต้องมีภาพสำหรับเทรนอย่างน้อย {min_images} ภาพ (ปัจจุบันมี {len(samples)} ภาพ)",
+                "message": f"ต้องมีภาพสินค้าปกติ (OK) อย่างน้อย 2 ภาพสำหรับเทรน PatchCore (wide_resnet50_2) ปัจจุบันมี {len(ok_samples)} ภาพ",
                 "sample_count": len(samples),
             }
 
         self._update(
             status="running",
             progress=5,
-            stage="Preparing training data",
-            message=f"เริ่มต้นเทรนโมเดลจากภาพจริง {len(samples)} ภาพ...",
+            stage="Preparing PatchCore (wide_resnet50_2)",
+            message=f"เริ่มต้นเทรน PatchCore (wide_resnet50_2 บน Anomalib) จากภาพ OK {len(ok_samples)} ภาพ / NG {len(samples) - len(ok_samples)} ภาพ...",
             started_at=utc_now_iso(),
             finished_at=None,
             sample_count=len(samples),
+            patchcore_trained=False,
             yolo_trained=False,
             reference_trained=False,
             metrics={},
@@ -120,7 +129,7 @@ class TrainingService:
 
         return {
             "started": True,
-            "message": f"เริ่มเทรนโมเดลจาก {len(samples)} ภาพแล้ว",
+            "message": f"เริ่มเทรน PatchCore (wide_resnet50_2) จาก {len(samples)} ภาพแล้ว",
             "state": self.get_status(),
         }
 
@@ -133,100 +142,71 @@ class TrainingService:
     ) -> None:
         try:
             t0 = time.time()
-            # --------------------------------------------------------------
-            # STAGE 1: Build Scale-Invariant OpenCV Reference + Patch Profile
-            # --------------------------------------------------------------
-            self._update(
-                progress=15,
-                stage="Building Scale-Invariant Reference Model",
-                message="กำลังสกัดจุดเด่นภาพ (SIFT/ORB & Patch Features) เพื่อรองรับการถ่ายใกล้-ไกลจากมือถือ...",
-            )
-            profile_info = self._build_reference_profile(samples, product_id)
-            self._update(
-                progress=35,
-                reference_trained=True,
-                classes=profile_info["classes"],
-                message=f"สร้างโมเดลอ้างอิง Scale-Invariant สำเร็จ ({profile_info['ok_templates']} ภาพ OK, {profile_info['defect_patches']} จุดตำหนิ)",
-            )
+            ok_paths = [s["image_path"] for s in samples if str(s.get("sample_type", "")).upper() == "OK"]
+            ng_paths = [s["image_path"] for s in samples if str(s.get("sample_type", "")).upper() != "OK"]
 
             # --------------------------------------------------------------
-            # STAGE 2: Build Multi-Scale Augmented YOLO Dataset & Fine-Tune
+            # STAGE 1 (PRIMARY): Train Anomalib PatchCore (wide_resnet50_2)
+            # Zero manual bounding-box drawing required!
             # --------------------------------------------------------------
+            def _pc_progress(pct: int, msg: str):
+                self._update(
+                    progress=min(85, pct),
+                    stage="Training PatchCore (wide_resnet50_2 · anomalib)",
+                    message=msg,
+                )
+
+            pc_meta = patchcore_detector.train(
+                ok_image_paths=ok_paths,
+                ng_image_paths=ng_paths,
+                progress_cb=_pc_progress,
+            )
+            self._update(
+                progress=88,
+                patchcore_trained=True,
+                stage="PatchCore Ready",
+                message=f"เทรน PatchCore (wide_resnet50_2) สำเร็จ! (Memory Bank {pc_meta['memory_bank_shape']})",
+            )
+
+            # Optional secondary YOLO fine-tuning ONLY if user manually drew boxes & opted in
             annotated_samples = [
                 s for s in samples if len(json.loads(s.get("annotations_json") or "[]")) > 0
             ]
-            if not run_yolo or len(annotated_samples) < 2:
+            yolo_ok = False
+            yolo_metrics: Dict[str, Any] = {}
+            if run_yolo and len(annotated_samples) >= 4:
                 self._update(
-                    status="completed_reference_only",
-                    progress=100,
-                    stage="Completed (Reference CV Ready)",
-                    message=(
-                        "เทรนโมเดลอ้างอิง Scale-Invariant เสร็จสมบูรณ์พร้อมใช้งานจริง "
-                        "(หากต้องการเทรน YOLO เพิ่มเติม ให้วาดกรอบสี่เหลี่ยมบนภาพอย่างน้อย 2 ภาพ)"
-                    ),
-                    finished_at=utc_now_iso(),
-                    metrics={
-                        "elapsed_sec": round(time.time() - t0, 1),
-                        "ok_templates": profile_info["ok_templates"],
-                        "defect_patches": profile_info["defect_patches"],
-                        "ok_patches": profile_info["ok_patches"],
-                    },
+                    progress=90,
+                    stage="Optional YOLO Fine-Tuning",
+                    message="กำลังเทรน YOLO เสริมจากกรอบที่วาดไว้...",
                 )
-                return
+                dataset_yaml, class_names, _ = self._prepare_yolo_dataset(annotated_samples)
+                yolo_ok, _, yolo_metrics = self._train_yolo(dataset_yaml, epochs=epochs)
+                if yolo_ok:
+                    yolo_detector.invalidate_cache()
 
-            self._update(
-                progress=45,
-                stage="Generating Multi-Scale YOLO Dataset",
-                message="กำลังสร้างชุดข้อมูล YOLO แบบ Multi-Scale (จำลองระยะถ่ายใกล้-ไกลและแสง)...",
-            )
-            dataset_yaml, class_names, total_aug = self._prepare_yolo_dataset(annotated_samples)
-            self._update(
-                progress=55,
-                stage="Training YOLO Model",
-                classes=class_names,
-                message=f"กำลังเทรน Ultralytics YOLO ({total_aug} ภาพจำลองหลายระยะ, {epochs} epochs)...",
-            )
-
-            yolo_ok, yolo_msg, yolo_metrics = self._train_yolo(dataset_yaml, epochs=epochs)
             elapsed = round(time.time() - t0, 1)
-
-            if yolo_ok:
-                yolo_detector.invalidate_cache()
-                self._update(
-                    status="completed",
-                    progress=100,
-                    stage="Completed (YOLO + Scale-Invariant Ready)",
-                    message=f"เทรนโมเดลสำเร็จ! บันทึก weights/best.pt และ Reference Model เรียบร้อย ({elapsed}s)",
-                    finished_at=utc_now_iso(),
-                    yolo_trained=True,
-                    metrics={
-                        "elapsed_sec": elapsed,
-                        "augmented_images": total_aug,
-                        "classes": class_names,
-                        **yolo_metrics,
-                    },
-                )
-            else:
-                self._update(
-                    status="completed_reference_only",
-                    progress=100,
-                    stage="Reference Ready (YOLO Skipped)",
-                    message=f"โมเดล Scale-Invariant พร้อมใช้งานแล้ว (YOLO: {yolo_msg})",
-                    finished_at=utc_now_iso(),
-                    yolo_trained=False,
-                    metrics={
-                        "elapsed_sec": elapsed,
-                        "augmented_images": total_aug,
-                        "yolo_note": yolo_msg,
-                    },
-                )
+            self._update(
+                status="completed",
+                progress=100,
+                stage="Completed (PatchCore wide_resnet50_2 Ready)",
+                message=f"เทรน PatchCore (wide_resnet50_2 บน Anomalib) สำเร็จพร้อมใช้งานจริง ({elapsed}s)",
+                finished_at=utc_now_iso(),
+                patchcore_trained=True,
+                yolo_trained=yolo_ok,
+                metrics={
+                    "elapsed_sec": elapsed,
+                    **pc_meta,
+                    **yolo_metrics,
+                },
+            )
         except Exception as exc:
             logger.exception("Training pipeline error")
             self._update(
                 status="failed",
                 progress=0,
                 stage="Failed",
-                message=f"เกิดข้อผิดพลาดระหว่างการเทรน: {exc}",
+                message=f"เกิดข้อผิดพลาดระหว่างการเทรน PatchCore: {exc}",
                 finished_at=utc_now_iso(),
             )
 

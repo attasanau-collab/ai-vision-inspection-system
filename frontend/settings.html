@@ -43,13 +43,13 @@
       <div id="panel-train" class="stack-16">
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title"><i data-lucide="graduation-cap"></i> เทรน AI อัตโนมัติ (ไม่ต้องลากกรอบเอง · ฟรี 100%)</h2>
+            <h2 class="card-title"><i data-lucide="graduation-cap"></i> เทรน PatchCore (wide_resnet50_2 · anomalib) อัตโนมัติ</h2>
             <span id="train-count-badge" class="badge badge-review">0 / 10 ภาพ</span>
           </div>
 
           <p class="form-hint" style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);">
-            แค่ถ่ายหรือเลือกรูป <strong>สินค้าปกติ (OK)</strong> (แนะนำ 5–10 รูป จากระยะใกล้-ไกลต่างกันเล็กน้อย) และรูป <strong>สินค้ามีตำหนิ (NG)</strong> (ถ้ามี)
-            <strong>ไม่ต้องลากกรอบสี่เหลี่ยมเอง!</strong> AI (MobileNet v2 PatchCore) จะแยกเฉพาะวัตถุตรงหน้า (ตัดพื้นหลังออกเอง) และเรียนรู้จุดดี/จุดเสียให้อัตโนมัติ ฟรี 100% ไม่ต้องใช้บัตรเครดิต
+            แค่ถ่ายหรือเลือกรูป <strong>สินค้าปกติ (OK)</strong> (แนะนำ 5–10 รูป) และรูป <strong>สินค้ามีตำหนิ (NG)</strong> (ถ้ามี)
+            <strong>ไม่ต้องลากกรอบสี่เหลี่ยมเอง!</strong> โมเดลหลัก <strong>PatchCore (`wide_resnet50_2` บน Anomalib)</strong> จะแยกเฉพาะวัตถุตรงหน้า ตัดพื้นหลังออกเอง สร้าง Memory Bank + Heatmap และชี้จุดเสียให้อัตโนมัติ (หากเปิดผ่าน Vercel โดยไม่ต่อเครื่องคอม จะใช้ MobileNet v2 PatchCore บนมือถือแทนให้อัตโนมัติ)
           </p>
 
           <div class="progress-track" style="margin-bottom:10px;">

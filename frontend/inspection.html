@@ -156,14 +156,16 @@
           </div>
         </div>
 
-        <!-- Original vs Bounding Box Annotated Toggle -->
+        <!-- Original vs Bounding Box Annotated vs PatchCore Heatmap Toggle -->
         <div class="tabs-bar" style="margin-bottom:10px;">
-          <button type="button" class="tab-btn active" id="tab-show-annotated">ภาพผลตรวจ (กรอบ OK / NOK)</button>
-          <button type="button" class="tab-btn" id="tab-show-original">ภาพต้นฉบับ (Original)</button>
+          <button type="button" class="tab-btn active" id="tab-show-annotated">กรอบ OK / NOK</button>
+          <button type="button" class="tab-btn hidden" id="tab-show-heatmap">Heatmap (PatchCore)</button>
+          <button type="button" class="tab-btn" id="tab-show-original">ภาพต้นฉบับ</button>
         </div>
 
         <div class="camera-stage" style="background:#0f172a;margin-bottom:14px;">
           <img id="result-annotated-img" alt="Annotated inspection result" />
+          <img id="result-heatmap-img" class="hidden" alt="PatchCore Anomaly Heatmap" />
           <img id="result-original-img" class="hidden" alt="Original image" />
         </div>
 

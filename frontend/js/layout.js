@@ -118,19 +118,19 @@ window.QCLayout = (() => {
       try {
         const st = await QCApp.apiFetch("/api/system/status");
         if (bDot) bDot.className = "status-dot online";
-        if (bText) bText.textContent = "Python YOLO + Supabase";
+        if (bText) bText.textContent = "PatchCore (wide_resnet50_2)";
         if (mDot) mDot.className = st.model_ready ? "status-dot online" : "status-dot warn";
         if (mText) {
-          mText.textContent = st.model_ready
-            ? st.yolo_ready
-              ? `Model: ${st.active_model}`
-              : `Model: 10-Img Ref (${st.reference_sample_count})`
+          mText.textContent = st.patchcore_ready
+            ? `PatchCore wide_resnet50_2`
+            : st.yolo_ready
+            ? `Model: ${st.active_model}`
             : "Model: Not Trained";
         }
         syncPills(
           `badge ${st.model_ready ? "badge-ok" : "badge-review"}`,
           `<span class="status-dot ${st.model_ready ? "online" : "warn"}"></span>${
-            st.model_ready ? "Model Ready" : "Model Not Ready"
+            st.patchcore_ready ? "PatchCore Ready" : st.model_ready ? "Model Ready" : "Train PatchCore"
           }`
         );
         return { mode: "python", ...st };

@@ -37,6 +37,7 @@ from backend.services import (
     generate_inspection_pdf,
     measurement_service,
     opencv_processor,
+    patchcore_detector,
     supabase_sync,
     yolo_detector,
 )
@@ -132,6 +133,10 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
         if measurement.get("within_tolerance") is not None:
             measurement["within_tolerance"] = bool(measurement["within_tolerance"])
 
+    heatmap_url = ""
+    if isinstance(opencv_analysis, dict):
+        heatmap_url = str(opencv_analysis.get("heatmap_image_url", ""))
+
     return {
         "id": insp_id,
         "inspection_code": record_row["inspection_code"],
@@ -144,6 +149,7 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
         "annotated_image_path": record_row["annotated_image_path"],
         "original_image_url": f"/uploads/{orig_name}" if orig_name else "",
         "annotated_image_url": f"/results/{ann_name}" if ann_name else "",
+        "heatmap_image_url": heatmap_url,
         "multi_angle_urls": multi_names,
         "decision": record_row["decision"],
         "decision_reason": record_row["decision_reason"],
@@ -264,10 +270,15 @@ async def run_inspection(
         min_area=min_area,
     )
 
-    # STEP 3B: YOLO + Scale-Invariant Reference Model Inference
+    # STEP 3B: PRIMARY MODEL — PatchCore (wide_resnet50_2 on Anomalib) + Optional YOLO
     active_model = settings.get("active_model", "best.pt")
     conf_thresh = float(settings.get("confidence_threshold", "0.35"))
     iou_thresh = float(settings.get("iou_threshold", "0.45"))
+
+    pc_res = patchcore_detector.predict(
+        image_bgr,
+        sensitivity=sensitivity,
+    )
 
     yolo_res = yolo_detector.detect(
         image_bgr,
@@ -275,33 +286,34 @@ async def run_inspection(
         conf_threshold=conf_thresh,
         iou_threshold=iou_thresh,
     )
-    ref_res = opencv_processor.run_scale_invariant_reference_check(
-        image_bgr,
-        product_id=product_id.strip() or None,
-        sensitivity=sensitivity,
-    )
 
-    # Combine detections cleanly without inventing any fake detections
     combined_detections: List[Dict[str, Any]] = []
     model_ready = False
     model_used_parts: List[str] = []
 
+    if pc_res["model_ready"]:
+        model_ready = True
+        model_used_parts.append(pc_res["model_name"])
+        combined_detections.extend(pc_res["detections"])
+        opencv_result["patchcore"] = {
+            "backbone": patchcore_detector.backbone,
+            "anomalib_version": patchcore_detector.anomalib_version,
+            "anomaly_score": pc_res["anomaly_score"],
+            "image_threshold": pc_res["image_threshold"],
+            "pixel_threshold": pc_res["pixel_threshold"],
+            "foreground_bbox": pc_res["foreground_bbox"],
+        }
+
     if yolo_res["model_ready"]:
         model_ready = True
         model_used_parts.append(f"YOLO ({yolo_res['model_name']})")
-        combined_detections.extend(yolo_res["detections"])
-
-    if ref_res.get("ready"):
-        model_ready = True
-        model_used_parts.append("Scale-Invariant Reference CV (10-Image)")
-        # Add reference detections that don't duplicate existing YOLO boxes
-        for rd in ref_res.get("detections", []):
-            duplicate = any(
-                _box_iou(rd["bbox"], yd["bbox"]) > 0.45 and rd["status_tag"] == yd["status_tag"]
-                for yd in combined_detections
+        for yd in yolo_res["detections"]:
+            dup = any(
+                _box_iou(yd["bbox"], cd["bbox"]) > 0.45 and yd["status_tag"] == cd["status_tag"]
+                for cd in combined_detections
             )
-            if not duplicate:
-                combined_detections.append(rd)
+            if not dup:
+                combined_detections.append(yd)
 
     defect_dets = [d for d in combined_detections if d.get("status_tag") != "OK"]
     ok_dets = [d for d in combined_detections if d.get("status_tag") == "OK"]
@@ -314,8 +326,8 @@ async def run_inspection(
     ai_result = {
         "model_ready": model_ready,
         "model_used": " + ".join(model_used_parts) if model_used_parts else "Not Trained / Not Ready",
+        "patchcore_status": pc_res["status_message"],
         "yolo_status": yolo_res["status_message"],
-        "reference_status": ref_res.get("status_message", ""),
         "detections": combined_detections,
         "defect_count": len(defect_dets),
         "ok_region_count": len(ok_dets),
@@ -342,16 +354,21 @@ async def run_inspection(
         settings=settings,
     )
 
-    # Render real annotated image (Green OK boxes & Red NOK boxes on real image)
+    # Render real annotated image (Green OK boxes & Red NOK boxes on real image) + PatchCore Heatmap
     annotated_bgr = draw_inspection_annotations(
         image_bgr=image_bgr,
         detections=combined_detections,
-        opencv_contours=None,  # Keep image clean & truthful — only show real model/reference boxes
+        opencv_contours=None,
         decision=decision,
     )
     insp_code = f"INS-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
     annotated_path = RESULTS_DIR / f"{insp_code}_annotated.jpg"
     cv2.imwrite(str(annotated_path), annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+    if pc_res.get("heatmap_bgr") is not None:
+        heatmap_path = RESULTS_DIR / f"{insp_code}_heatmap.jpg"
+        cv2.imwrite(str(heatmap_path), pc_res["heatmap_bgr"], [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        opencv_result["heatmap_image_url"] = f"/results/{heatmap_path.name}"
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     created_at = utc_now_iso()

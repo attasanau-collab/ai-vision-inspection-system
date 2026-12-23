@@ -19,18 +19,17 @@
   });
 
   function bindTabs() {
-    document.getElementById("btn-view-annotated").addEventListener("click", () => {
-      document.getElementById("btn-view-annotated").classList.add("active");
-      document.getElementById("btn-view-original").classList.remove("active");
-      document.getElementById("res-img-annotated").classList.remove("hidden");
-      document.getElementById("res-img-original").classList.add("hidden");
-    });
-    document.getElementById("btn-view-original").addEventListener("click", () => {
-      document.getElementById("btn-view-original").classList.add("active");
-      document.getElementById("btn-view-annotated").classList.remove("active");
-      document.getElementById("res-img-original").classList.remove("hidden");
-      document.getElementById("res-img-annotated").classList.add("hidden");
-    });
+    const switchView = (mode) => {
+      document.getElementById("btn-view-annotated").classList.toggle("active", mode === "annotated");
+      document.getElementById("btn-view-heatmap")?.classList.toggle("active", mode === "heatmap");
+      document.getElementById("btn-view-original").classList.toggle("active", mode === "original");
+      document.getElementById("res-img-annotated").classList.toggle("hidden", mode !== "annotated");
+      document.getElementById("res-img-heatmap")?.classList.toggle("hidden", mode !== "heatmap");
+      document.getElementById("res-img-original").classList.toggle("hidden", mode !== "original");
+    };
+    document.getElementById("btn-view-annotated").addEventListener("click", () => switchView("annotated"));
+    document.getElementById("btn-view-heatmap")?.addEventListener("click", () => switchView("heatmap"));
+    document.getElementById("btn-view-original").addEventListener("click", () => switchView("original"));
 
     document.getElementById("btn-export-pdf").addEventListener("click", () => {
       if (!currentRecord) return;
@@ -92,9 +91,16 @@
     modelTag.className = `badge ${rec.model_ready ? "badge-blue" : "badge-review"}`;
 
     const annImg = document.getElementById("res-img-annotated");
+    const heatImg = document.getElementById("res-img-heatmap");
+    const heatTab = document.getElementById("btn-view-heatmap");
     const origImg = document.getElementById("res-img-original");
     if (rec.annotated_image_url) annImg.src = QCApp.mediaUrl(rec.annotated_image_url);
     if (rec.original_image_url) origImg.src = QCApp.mediaUrl(rec.original_image_url);
+    const heatUrl = rec.heatmap_image_url || (rec.opencv_analysis && rec.opencv_analysis.heatmap_image_url) || "";
+    if (heatImg && heatTab && heatUrl) {
+      heatImg.src = QCApp.mediaUrl(heatUrl);
+      heatTab.classList.remove("hidden");
+    }
 
     // Multi-angle strip
     const multiWrap = document.getElementById("res-multi-angles");

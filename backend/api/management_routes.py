@@ -33,6 +33,7 @@ from backend.database import (
 )
 from backend.services import (
     opencv_processor,
+    patchcore_detector,
     supabase_sync,
     training_service,
     yolo_detector,
@@ -265,8 +266,8 @@ def save_settings(payload: SettingsPayload):
 def system_status(check_supabase: bool = False):
     settings = get_all_settings()
     active_model = settings.get("active_model", "best.pt")
+    pc_info = patchcore_detector.get_model_info()
     yolo_ready, yolo_msg = yolo_detector.is_model_ready(active_model)
-    ref_ready, ref_profile = opencv_processor.has_reference_profile()
     train_state = training_service.get_status()
 
     conn = get_connection()
@@ -281,14 +282,16 @@ def system_status(check_supabase: bool = False):
 
     return {
         "status": "online",
-        "backend": "FastAPI + OpenCV + Ultralytics YOLO",
+        "backend": "FastAPI + Anomalib PatchCore (wide_resnet50_2) + OpenCV",
+        "primary_model": "PatchCore (wide_resnet50_2 · anomalib)",
+        "anomalib_version": patchcore_detector.anomalib_version,
         "opencv_version": cv2.__version__,
-        "model_ready": yolo_ready or ref_ready,
+        "model_ready": pc_info["ready"] or yolo_ready,
+        "patchcore_ready": pc_info["ready"],
+        "patchcore": pc_info,
         "yolo_ready": yolo_ready,
         "yolo_message": yolo_msg,
         "active_model": active_model,
-        "reference_model_ready": ref_ready,
-        "reference_sample_count": ref_profile.get("sample_count", 0) if ref_ready else 0,
         "training": train_state,
         "counts": {
             "inspections": int(insp_cnt),

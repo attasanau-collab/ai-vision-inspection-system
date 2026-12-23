@@ -104,19 +104,17 @@
 
     document.getElementById("btn-run-inspection").addEventListener("click", runInspection);
 
-    document.getElementById("tab-show-annotated").addEventListener("click", () => {
-      document.getElementById("tab-show-annotated").classList.add("active");
-      document.getElementById("tab-show-original").classList.remove("active");
-      document.getElementById("result-annotated-img").classList.remove("hidden");
-      document.getElementById("result-original-img").classList.add("hidden");
-    });
-
-    document.getElementById("tab-show-original").addEventListener("click", () => {
-      document.getElementById("tab-show-original").classList.add("active");
-      document.getElementById("tab-show-annotated").classList.remove("active");
-      document.getElementById("result-original-img").classList.remove("hidden");
-      document.getElementById("result-annotated-img").classList.add("hidden");
-    });
+    const setResultView = (mode) => {
+      document.getElementById("tab-show-annotated").classList.toggle("active", mode === "annotated");
+      document.getElementById("tab-show-heatmap")?.classList.toggle("active", mode === "heatmap");
+      document.getElementById("tab-show-original").classList.toggle("active", mode === "original");
+      document.getElementById("result-annotated-img").classList.toggle("hidden", mode !== "annotated");
+      document.getElementById("result-heatmap-img")?.classList.toggle("hidden", mode !== "heatmap");
+      document.getElementById("result-original-img").classList.toggle("hidden", mode !== "original");
+    };
+    document.getElementById("tab-show-annotated").addEventListener("click", () => setResultView("annotated"));
+    document.getElementById("tab-show-heatmap")?.addEventListener("click", () => setResultView("heatmap"));
+    document.getElementById("tab-show-original").addEventListener("click", () => setResultView("original"));
   }
 
   function showCameraError(message) {
@@ -362,9 +360,22 @@
     document.getElementById("btn-view-full-report").href = `result.html?id=${encodeURIComponent(targetId)}`;
 
     const annImg = document.getElementById("result-annotated-img");
+    const heatImg = document.getElementById("result-heatmap-img");
+    const heatTab = document.getElementById("tab-show-heatmap");
     const origImg = document.getElementById("result-original-img");
     annImg.src = QCApp.mediaUrl(res.annotated_image_url);
     origImg.src = QCApp.mediaUrl(res.original_image_url);
+    const heatUrl = res.heatmap_image_url || (res.opencv_analysis && res.opencv_analysis.heatmap_image_url) || "";
+    if (heatImg && heatTab) {
+      if (heatUrl) {
+        heatImg.src = QCApp.mediaUrl(heatUrl);
+        heatTab.classList.remove("hidden");
+      } else {
+        heatTab.classList.add("hidden");
+      }
+      heatImg.classList.add("hidden");
+      heatTab.classList.remove("active");
+    }
     annImg.classList.remove("hidden");
     origImg.classList.add("hidden");
     document.getElementById("tab-show-annotated").classList.add("active");

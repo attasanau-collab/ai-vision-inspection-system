@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
-title Mobile Quality Inspection System (YOLO + OpenCV)
+title Mobile Quality Inspection System (PatchCore wide_resnet50_2 · Anomalib)
 echo ========================================================================
-echo   MOBILE QUALITY INSPECTION SYSTEM — FastAPI + YOLO + OpenCV
+echo   MOBILE QUALITY INSPECTION — Anomalib PatchCore (wide_resnet50_2)
 echo ========================================================================
 echo.
 
@@ -15,8 +15,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [1/3] Checking Python dependencies...
-python -c "import fastapi, uvicorn, cv2, ultralytics, numpy, PIL, fpdf, httpx" >nul 2>&1
+echo [1/3] Checking Python dependencies (Anomalib PatchCore + OpenCV + FastAPI)...
+python -c "import fastapi, uvicorn, cv2, anomalib, torch, torchvision, numpy, PIL, fpdf, httpx" >nul 2>&1
 if errorlevel 1 (
     echo [INFO] Installing required packages from requirements.txt...
     pip install -r requirements.txt
