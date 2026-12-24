@@ -100,11 +100,23 @@
                 <input id="input-product-id" class="form-input" type="text" placeholder="เช่น PD-001" />
               </div>
               <div class="form-group">
-                <label class="form-label" for="product-select">มาตรฐานสินค้า</label>
+                <label class="form-label" for="product-select">มาตรฐานสินค้า (Multi-Part)</label>
                 <select id="product-select" class="form-select">
                   <option value="">-- ทั่วไป --</option>
                 </select>
               </div>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="input-camera-angle">มุมกล้อง / ด้านที่ตรวจ (Camera View / Angle)</label>
+              <select id="input-camera-angle" class="form-select">
+                <option value="Front">Front (ด้านหน้า)</option>
+                <option value="Back">Back (ด้านหลัง)</option>
+                <option value="Top">Top (ด้านบน)</option>
+                <option value="Side Left">Side Left (ด้านซ้าย)</option>
+                <option value="Side Right">Side Right (ด้านขวา)</option>
+                <option value="Close-Up">Close-Up (ซูมจุดสำคัญ)</option>
+              </select>
             </div>
 
             <details>
@@ -176,10 +188,10 @@
           </div>
         </div>
 
-        <!-- On-site Operator Confirm / Toggle OK or NG -->
+        <!-- On-site Operator Confirm / Toggle OK or NG + Training Feedback Loop -->
         <div id="inline-override-bar" class="override-bar" style="margin-bottom:14px;">
-          <div class="override-label">ยืนยันหรือสลับสถานะหน้างาน (บันทึกอัตโนมัติลง Supabase):</div>
-          <div class="grid-2" style="gap:8px;">
+          <div class="override-label">ยืนยันสถานะหน้างาน หรือส่งภาพเข้า Training Center (AI Pre-Annotation):</div>
+          <div class="grid-2" style="gap:8px;margin-bottom:8px;">
             <button type="button" id="btn-confirm-ok" class="btn btn-ok-outline btn-sm">
               <i data-lucide="check-circle-2"></i>
               <span>ยืนยัน OK (ผ่าน)</span>
@@ -189,6 +201,10 @@
               <span>ยืนยัน NG (ไม่ผ่าน)</span>
             </button>
           </div>
+          <button type="button" id="btn-send-to-training" class="btn btn-secondary btn-sm btn-block">
+            <i data-lucide="graduation-cap"></i>
+            <span>ส่งเข้า Training Center (รอตรวจยืนยัน Dataset)</span>
+          </button>
         </div>
 
         <!-- Image View Tabs: Detection | Anomaly Heatmap | FG Debug | Reference Image | Original -->
@@ -200,13 +216,15 @@
           <button type="button" class="tab-btn" id="tab-show-original">Original</button>
         </div>
 
-        <div class="camera-stage" style="margin-bottom:14px;">
+        <div class="camera-stage bbox-stage-wrap" style="margin-bottom:10px;">
           <img id="result-annotated-img" alt="OK / NOK Bounding Box" />
+          <div id="inspect-bbox-overlay" class="bbox-overlay-layer"></div>
           <img id="result-heatmap-img" class="hidden" alt="PatchCore Anomaly Heatmap" />
           <img id="result-fgdebug-img" class="hidden" alt="Foreground Isolation Debug" />
           <div id="result-reference-pane" class="hidden" style="width:100%;height:100%;overflow:auto;padding:12px;background:#0f172a;color:#e2e8f0;"></div>
           <img id="result-original-img" class="hidden" alt="Original image" />
         </div>
+        <div id="inspect-bbox-detail" class="bbox-detail-card hidden"></div>
 
         <!-- Recommendations Box (shown when REVIEW / NG has guidance) -->
         <div id="inline-recommendations-box" class="alert alert-warning hidden" style="margin-bottom:12px;"></div>

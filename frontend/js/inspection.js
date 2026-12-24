@@ -106,6 +106,7 @@
     document.getElementById("btn-run-inspection").addEventListener("click", runInspection);
     document.getElementById("btn-confirm-ok")?.addEventListener("click", () => applyOperatorDecision("OK"));
     document.getElementById("btn-confirm-ng")?.addEventListener("click", () => applyOperatorDecision("NG"));
+    document.getElementById("btn-send-to-training")?.addEventListener("click", sendCurrentToTraining);
 
     const setResultView = (mode) => {
       document.getElementById("tab-show-annotated").classList.toggle("active", mode === "annotated");
@@ -114,6 +115,7 @@
       document.getElementById("tab-show-reference")?.classList.toggle("active", mode === "reference");
       document.getElementById("tab-show-original").classList.toggle("active", mode === "original");
       document.getElementById("result-annotated-img").classList.toggle("hidden", mode !== "annotated");
+      document.getElementById("inspect-bbox-overlay")?.classList.toggle("hidden", mode !== "annotated");
       document.getElementById("result-heatmap-img")?.classList.toggle("hidden", mode !== "heatmap");
       document.getElementById("result-fgdebug-img")?.classList.toggle("hidden", mode !== "fgdebug");
       document.getElementById("result-reference-pane")?.classList.toggle("hidden", mode !== "reference");
@@ -305,6 +307,7 @@
     };
     const defectOnly = document.getElementById("toggle-defect-only")?.checked ?? true;
     const useFgIsolation = document.getElementById("toggle-fg-isolation")?.checked ?? true;
+    const cameraAngle = document.getElementById("input-camera-angle")?.value || "Front";
 
     try {
       let result = null;
@@ -317,6 +320,7 @@
         fd.append("product_name", productInfo.product_name);
         fd.append("material", productInfo.material);
         fd.append("work_order", productInfo.work_order);
+        fd.append("camera_angle", cameraAngle);
         fd.append("defect_only_mode", defectOnly ? "true" : "false");
         fd.append("use_foreground_isolation", useFgIsolation ? "true" : "false");
 
@@ -342,7 +346,8 @@
           useFgIsolation,
           (stepNum, stepText) => {
             btn.innerHTML = `<span class="spinner"></span><span>ขั้นที่ ${stepNum}/11: ${QCApp.escapeHtml(stepText)}</span>`;
-          }
+          },
+          cameraAngle
         );
         result = await QCApp.cloudSaveInspection(computed);
       }
@@ -359,6 +364,105 @@
       btn.innerHTML = origHtml;
       if (window.lucide) window.lucide.createIcons();
     }
+  }
+
+  async function sendCurrentToTraining() {
+    if (!lastResult) return;
+    const btn = document.getElementById("btn-send-to-training");
+    if (btn) btn.disabled = true;
+    try {
+      if (usePythonBackend && lastResult.id) {
+        const r = await QCApp.apiFetch(`/api/inspection/result/${encodeURIComponent(lastResult.id)}/send-to-training`, { method: "POST" });
+        QCApp.showToast(`ส่งเข้า Training Center แล้ว (PENDING_REVIEW · AI Pre-Annotations: ${r.ai_pre_annotations_count})`, "success", 4500);
+      } else {
+        await QCApp.cloudSubmitFeedbackSample(lastResult);
+        QCApp.showToast("ส่งเข้า Training Center แล้ว (สถานะ PENDING_REVIEW — ยืนยัน Dataset ได้ในหน้า Settings)", "success", 4500);
+      }
+    } catch (err) {
+      QCApp.showToast(`ส่งเข้า Training Center ไม่สำเร็จ: ${err.message}`, "error", 4500);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderClickableOverlays(res, overlayId, detailId, imgId) {
+    const overlay = document.getElementById(overlayId);
+    const detail = document.getElementById(detailId);
+    const imgEl = document.getElementById(imgId);
+    if (!overlay || !detail || !imgEl) return;
+    overlay.innerHTML = "";
+    detail.classList.add("hidden");
+
+    const imgW = Number(res.opencv_analysis?.image_width || imgEl.naturalWidth || 1);
+    const imgH = Number(res.opencv_analysis?.image_height || imgEl.naturalHeight || 1);
+    const items = [];
+
+    // 1) Real YOLO Detections (strictly source = yolo_detection)
+    for (const d of res.boxes || res.detections || []) {
+      const coords = d.xyxy || d.bbox;
+      if (!Array.isArray(coords) || coords.length !== 4) continue;
+      const isNorm = Math.max(...coords) <= 1.05;
+      const nx1 = isNorm ? coords[0] : coords[0] / imgW;
+      const ny1 = isNorm ? coords[1] : coords[1] / imgH;
+      const nx2 = isNorm ? coords[2] : coords[2] / imgW;
+      const ny2 = isNorm ? coords[3] : coords[3] / imgH;
+      items.push({
+        source: "yolo_detection",
+        sourceLabel: "YOLO Detection",
+        className: d.label || d.class_name || "OTHER_DEFECT",
+        statusTag: d.status_tag || "NOK",
+        confidence: d.confidence,
+        severity: d.status_tag === "OK" ? "NONE" : "HIGH",
+        description: `YOLO real bounding box (confidence ${Math.round((d.confidence || 0) * 100)}%)`,
+        location: `px [${coords.map((v) => Math.round(v)).join(", ")}]`,
+        normBox: [nx1, ny1, nx2, ny2],
+      });
+    }
+
+    // 2) AI Vision Proposals (strictly source = ai_vision_proposal — NEVER mixed with YOLO!)
+    const proposals = res.ai_vision_proposals || res.ai_vision_judge?.defects || res.opencv_analysis?.ai_vision_judge?.defects || [];
+    for (const p of proposals) {
+      const pb = p.proposed_bbox;
+      if (!Array.isArray(pb) || pb.length !== 4) continue;
+      items.push({
+        source: "ai_vision_proposal",
+        sourceLabel: "AI Vision Proposal",
+        className: p.type || "OTHER_DEFECT",
+        statusTag: "NOK",
+        confidence: res.ai_vision_judge?.confidence ?? null,
+        severity: p.severity || "MEDIUM",
+        description: p.description || "AI Vision Proposed Defect Region",
+        location: p.location_description || "บนตัวชิ้นงาน",
+        normBox: pb,
+      });
+    }
+
+    if (!items.length) return;
+    items.forEach((it, idx) => {
+      const [x1, y1, x2, y2] = it.normBox;
+      const div = document.createElement("div");
+      div.className = `bbox-hotspot ${it.source === "yolo_detection" ? "source-yolo" : "source-ai-proposal"} ${it.statusTag === "OK" ? "tag-ok" : ""}`;
+      div.style.left = `${(x1 * 100).toFixed(2)}%`;
+      div.style.top = `${(y1 * 100).toFixed(2)}%`;
+      div.style.width = `${Math.max(3, (x2 - x1) * 100).toFixed(2)}%`;
+      div.style.height = `${Math.max(3, (y2 - y1) * 100).toFixed(2)}%`;
+      div.innerHTML = `<span class="bbox-hotspot-tag">${it.source === "yolo_detection" ? "YOLO" : "AI"} · ${QCApp.escapeHtml(it.className)}</span>`;
+      div.addEventListener("click", (e) => {
+        e.stopPropagation();
+        overlay.querySelectorAll(".bbox-hotspot").forEach((el) => el.classList.remove("selected"));
+        div.classList.add("selected");
+        detail.classList.remove("hidden");
+        detail.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+            <strong>${QCApp.escapeHtml(it.className)}</strong>
+            <span class="badge ${it.source === "yolo_detection" ? "badge-ng" : "badge-review"}">${QCApp.escapeHtml(it.sourceLabel)}</span>
+          </div>
+          <div>${QCApp.escapeHtml(it.description)}</div>
+          <div class="form-hint" style="margin-top:4px;">Severity: ${QCApp.escapeHtml(it.severity)} · Position: ${QCApp.escapeHtml(it.location)} · Box: [${it.normBox.map((v) => Number(v).toFixed(2)).join(", ")}]</div>
+        `;
+      });
+      overlay.appendChild(div);
+    });
   }
 
   function updateOverrideButtons(decision) {
@@ -447,6 +551,7 @@
     const origImg = document.getElementById("result-original-img");
     annImg.src = QCApp.mediaUrl(res.annotated_image_url);
     origImg.src = QCApp.mediaUrl(res.original_image_url);
+    renderClickableOverlays(res, "inspect-bbox-overlay", "inspect-bbox-detail", "result-annotated-img");
 
     const heatUrl = res.heatmap_url || res.heatmap_image_url || (res.opencv_analysis && res.opencv_analysis.heatmap_image_url) || "";
     const fgDebugUrl = res.foreground_debug_url || (res.opencv_analysis && res.opencv_analysis.foreground_debug_url) || "";

@@ -26,6 +26,7 @@
       document.getElementById("btn-view-reference")?.classList.toggle("active", mode === "reference");
       document.getElementById("btn-view-original").classList.toggle("active", mode === "original");
       document.getElementById("res-img-annotated").classList.toggle("hidden", mode !== "annotated");
+      document.getElementById("res-bbox-overlay")?.classList.toggle("hidden", mode !== "annotated");
       document.getElementById("res-img-heatmap")?.classList.toggle("hidden", mode !== "heatmap");
       document.getElementById("res-img-fgdebug")?.classList.toggle("hidden", mode !== "fgdebug");
       document.getElementById("res-reference-pane")?.classList.toggle("hidden", mode !== "reference");
@@ -51,6 +52,26 @@
     document.getElementById("btn-sync-supabase").addEventListener("click", syncToSupabase);
     document.getElementById("btn-res-confirm-ok")?.addEventListener("click", () => applyResultDecision("OK"));
     document.getElementById("btn-res-confirm-ng")?.addEventListener("click", () => applyResultDecision("NG"));
+    document.getElementById("btn-res-send-training")?.addEventListener("click", sendResultToTraining);
+  }
+
+  async function sendResultToTraining() {
+    if (!currentRecord) return;
+    const btn = document.getElementById("btn-res-send-training");
+    if (btn) btn.disabled = true;
+    try {
+      if (QCApp.hasPythonBackend() && currentRecord.id && !String(currentRecord.id).startsWith("QC-") && !String(currentRecord.id).startsWith("INS-")) {
+        const r = await QCApp.apiFetch(`/api/inspection/result/${encodeURIComponent(currentRecord.id)}/send-to-training`, { method: "POST" });
+        QCApp.showToast(`ส่งเข้า Training Center แล้ว (PENDING_REVIEW · AI Pre-Annotations: ${r.ai_pre_annotations_count})`, "success", 4500);
+      } else {
+        await QCApp.cloudSubmitFeedbackSample(currentRecord);
+        QCApp.showToast("ส่งเข้า Training Center แล้ว (สถานะ PENDING_REVIEW — ตรวจสอบและยืนยันได้ใน Settings)", "success", 4500);
+      }
+    } catch (err) {
+      QCApp.showToast(`ส่งเข้า Training Center ไม่สำเร็จ: ${err.message}`, "error", 4500);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function updateResultOverrideButtons(decision) {
@@ -178,6 +199,73 @@
     const origImg = document.getElementById("res-img-original");
     if (rec.annotated_image_url) annImg.src = QCApp.mediaUrl(rec.annotated_image_url);
     if (rec.original_image_url) origImg.src = QCApp.mediaUrl(rec.original_image_url);
+
+    // Render Clickable Bounding Box Hotspots (YOLO Detection vs AI Vision Proposal — strictly separated)
+    const overlay = document.getElementById("res-bbox-overlay");
+    const detail = document.getElementById("res-bbox-detail");
+    if (overlay && detail) {
+      overlay.innerHTML = "";
+      detail.classList.add("hidden");
+      const iw = Number(rec.opencv_analysis?.image_width || 1);
+      const ih = Number(rec.opencv_analysis?.image_height || 1);
+      const hotspots = [];
+      for (const d of rec.boxes || rec.detections || []) {
+        const c = d.xyxy || d.bbox;
+        if (Array.isArray(c) && c.length === 4) {
+          const isN = Math.max(...c) <= 1.05;
+          hotspots.push({
+            source: "yolo_detection",
+            sourceLabel: "YOLO Detection",
+            className: d.label || d.class_name || "OTHER_DEFECT",
+            statusTag: d.status_tag || "NOK",
+            severity: d.status_tag === "OK" ? "NONE" : "HIGH",
+            description: `YOLO real detection (${Math.round((d.confidence || 0) * 100)}%)`,
+            location: `px [${c.map((v) => Math.round(v)).join(", ")}]`,
+            normBox: isN ? c : [c[0] / iw, c[1] / ih, c[2] / iw, c[3] / ih],
+          });
+        }
+      }
+      const props = rec.ai_vision_proposals || rec.ai_vision_judge?.defects || rec.opencv_analysis?.ai_vision_judge?.defects || [];
+      for (const p of props) {
+        if (Array.isArray(p.proposed_bbox) && p.proposed_bbox.length === 4) {
+          hotspots.push({
+            source: "ai_vision_proposal",
+            sourceLabel: "AI Vision Proposal",
+            className: p.type || "OTHER_DEFECT",
+            statusTag: "NOK",
+            severity: p.severity || "MEDIUM",
+            description: p.description || "AI Vision Proposed Defect",
+            location: p.location_description || "บนตัวชิ้นงาน",
+            normBox: p.proposed_bbox,
+          });
+        }
+      }
+      hotspots.forEach((it) => {
+        const [x1, y1, x2, y2] = it.normBox;
+        const div = document.createElement("div");
+        div.className = `bbox-hotspot ${it.source === "yolo_detection" ? "source-yolo" : "source-ai-proposal"} ${it.statusTag === "OK" ? "tag-ok" : ""}`;
+        div.style.left = `${(x1 * 100).toFixed(2)}%`;
+        div.style.top = `${(y1 * 100).toFixed(2)}%`;
+        div.style.width = `${Math.max(3, (x2 - x1) * 100).toFixed(2)}%`;
+        div.style.height = `${Math.max(3, (y2 - y1) * 100).toFixed(2)}%`;
+        div.innerHTML = `<span class="bbox-hotspot-tag">${it.source === "yolo_detection" ? "YOLO" : "AI"} · ${QCApp.escapeHtml(it.className)}</span>`;
+        div.addEventListener("click", (e) => {
+          e.stopPropagation();
+          overlay.querySelectorAll(".bbox-hotspot").forEach((el) => el.classList.remove("selected"));
+          div.classList.add("selected");
+          detail.classList.remove("hidden");
+          detail.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+              <strong>${QCApp.escapeHtml(it.className)}</strong>
+              <span class="badge ${it.source === "yolo_detection" ? "badge-ng" : "badge-review"}">${QCApp.escapeHtml(it.sourceLabel)}</span>
+            </div>
+            <div>${QCApp.escapeHtml(it.description)}</div>
+            <div class="form-hint" style="margin-top:4px;">Severity: ${QCApp.escapeHtml(it.severity)} · ${QCApp.escapeHtml(it.location)}</div>
+          `;
+        });
+        overlay.appendChild(div);
+      });
+    }
     const heatUrl = rec.heatmap_url || rec.heatmap_image_url || (rec.opencv_analysis && rec.opencv_analysis.heatmap_image_url) || "";
     const fgUrl = rec.foreground_debug_url || (rec.opencv_analysis && rec.opencv_analysis.foreground_debug_url) || "";
     if (heatImg && heatTab && heatUrl) {

@@ -203,34 +203,49 @@ class PatchCoreDetector:
             variants.append(cv2.warpAffine(crop_bgr, M, (w, h), borderMode=cv2.BORDER_REPLICATE))
         return variants
 
-    def is_ready(self) -> Tuple[bool, str]:
+    def _ckpt_path_for(self, product_id: str = "GENERAL", artifact_path: Optional[str] = None) -> Path:
+        if artifact_path and Path(artifact_path).exists():
+            return Path(artifact_path)
+        pid = (product_id or "GENERAL").strip()
+        if pid and pid.upper() != "GENERAL":
+            safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in pid)
+            cand = WEIGHTS_DIR / f"patchcore_{safe}.pt"
+            if cand.exists():
+                return cand
+        return PATCHCORE_CKPT_PATH
+
+    def is_ready(self, product_id: str = "GENERAL") -> Tuple[bool, str]:
         if not self.anomalib_available:
             return False, "anomalib library is not installed."
-        if not PATCHCORE_CKPT_PATH.exists():
+        ckpt = self._ckpt_path_for(product_id)
+        if not ckpt.exists():
             return (
                 False,
-                "ยังไม่ได้เทรนโมเดล PatchCore (wide_resnet50_2) — กรุณาเพิ่มรูปสินค้าปกติ (OK) ในหน้า Settings แล้วกดเทรน",
+                f"ยังไม่ได้เทรนโมเดล PatchCore สำหรับ {product_id or 'GENERAL'} — กรุณาเพิ่มรูปสินค้าปกติ (OK) ใน Training Center แล้วกดเทรน",
             )
-        return True, f"PatchCore ({self.backbone} · anomalib {self._anomalib_version}) Ready"
+        return True, f"PatchCore ({self.backbone} · {ckpt.name}) Ready"
 
     def invalidate_cache(self) -> None:
         self._model = None
         self._meta = {}
         self._loaded_mtime = 0.0
+        self._loaded_path = ""
 
-    def _ensure_loaded(self) -> bool:
-        if not PATCHCORE_CKPT_PATH.exists():
+    def _ensure_loaded(self, ckpt_path: Optional[Path] = None) -> bool:
+        target = ckpt_path or PATCHCORE_CKPT_PATH
+        if not target.exists():
             return False
-        mtime = PATCHCORE_CKPT_PATH.stat().st_mtime
-        if self._model is not None and mtime == self._loaded_mtime:
+        mtime = target.stat().st_mtime
+        if self._model is not None and mtime == self._loaded_mtime and getattr(self, "_loaded_path", "") == str(target):
             return True
-        ckpt = torch.load(str(PATCHCORE_CKPT_PATH), map_location=self.device, weights_only=False)
+        ckpt = torch.load(str(target), map_location=self.device, weights_only=False)
         model = self._create_fresh_model()
         model.memory_bank = ckpt["memory_bank"].to(self.device)
         model.eval()
         self._model = model
         self._meta = ckpt.get("meta", {})
         self._loaded_mtime = mtime
+        self._loaded_path = str(target)
         return True
 
     def get_model_info(self) -> Dict[str, Any]:
@@ -264,6 +279,8 @@ class PatchCoreDetector:
         coreset_sampling_ratio: float = 0.12,
         image_size: int = 256,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        product_id: str = "GENERAL",
+        save_path: Optional[Path] = None,
     ) -> Dict[str, Any]:
         if not self.anomalib_available:
             raise RuntimeError("anomalib is not installed. Run: pip install anomalib")
@@ -445,21 +462,36 @@ class PatchCoreDetector:
             "trained_at": utc_now_iso(),
         }
 
-        if progress_cb:
-            progress_cb(94, "กำลังบันทึกไฟล์ weights/patchcore_wide_resnet50_2.pt...")
+        target_ckpt = save_path
+        if target_ckpt is None:
+            pid_clean = (product_id or "GENERAL").strip()
+            if pid_clean and pid_clean.upper() != "GENERAL":
+                safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in pid_clean)
+                target_ckpt = WEIGHTS_DIR / f"patchcore_{safe}.pt"
+            else:
+                target_ckpt = PATCHCORE_CKPT_PATH
 
-        PATCHCORE_CKPT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        meta["product_id"] = (product_id or "GENERAL").strip() or "GENERAL"
+        meta["artifact_path"] = str(target_ckpt)
+
+        if progress_cb:
+            progress_cb(94, f"กำลังบันทึกไฟล์ {target_ckpt.name}...")
+
+        target_ckpt.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {"memory_bank": model.memory_bank.detach().cpu(), "meta": meta},
-            str(PATCHCORE_CKPT_PATH),
+            str(target_ckpt),
         )
 
-        self._model = model
-        self._meta = meta
-        self._loaded_mtime = PATCHCORE_CKPT_PATH.stat().st_mtime
+        # Only hot-load if this is the active default checkpoint (candidate version files don't overwrite active!)
+        if save_path is None:
+            self._model = model
+            self._meta = meta
+            self._loaded_mtime = target_ckpt.stat().st_mtime
+            self._loaded_path = str(target_ckpt)
 
         if progress_cb:
-            progress_cb(100, "เทรน PatchCore (wide_resnet50_2) เสร็จสมบูรณ์พร้อมใช้งาน!")
+            progress_cb(100, f"เทรน PatchCore ({meta['product_id']}) เสร็จสมบูรณ์!")
 
         return meta
 
@@ -472,6 +504,8 @@ class PatchCoreDetector:
         sensitivity: float = 0.55,
         use_foreground_isolation: bool = True,
         threshold_multiplier: float = 1.25,
+        product_id: str = "GENERAL",
+        artifact_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         h, w = image_bgr.shape[:2]
         if use_foreground_isolation:
@@ -481,7 +515,9 @@ class PatchCoreDetector:
 
         fg_debug_bgr = render_foreground_debug(image_bgr, fg_bbox, fg_found, used_isolation=use_foreground_isolation)
 
-        ready, msg = self.is_ready()
+        ckpt_path = self._ckpt_path_for(product_id, artifact_path)
+        ready = self.anomalib_available and ckpt_path.exists()
+        msg = f"PatchCore ({self.backbone} · {ckpt_path.name}) Ready" if ready else f"ยังไม่ได้เทรน PatchCore สำหรับ {product_id or 'GENERAL'}"
         if not ready:
             return {
                 "model_ready": False,
@@ -504,7 +540,7 @@ class PatchCoreDetector:
             }
 
         try:
-            if not self._ensure_loaded() or self._model is None:
+            if not self._ensure_loaded(ckpt_path) or self._model is None:
                 raise RuntimeError("Failed to load PatchCore checkpoint.")
 
             fx1, fy1, fx2, fy2 = fg_bbox

@@ -174,7 +174,11 @@ class DecisionEngine:
             reasons.append(f"PatchCore อยู่ในช่วงเฝ้าระวัง ({_fmt(score)} / Th {_fmt(eff_thresh)}) ร่วมกับสภาพแสง/มุมภาพต่างจากมาตรฐาน")
             recommendations.append("ถ่ายภาพใหม่ในมุมตรงและแสงสม่ำเสมอ")
 
-        # 5. All QA Criteria Passed -> OK
+        # 5. All QA Criteria Passed -> OK (NEVER treat YOLO=0 alone as OK without PatchCore or AI Vision corroboration!)
+        elif yolo_ready and not pc_ready and not (judge_avail and judge_assess == "OK" and judge_conf >= 0.75):
+            preliminary = "REVIEW"
+            reasons.append("YOLO ไม่พบกรอบตำหนิ แต่ยังไม่มี PatchCore หรือ AI Vision Judge ยืนยัน (ห้ามถือว่าไม่พบตำหนิใน YOLO เท่ากับผ่านอัตโนมัติ)")
+            recommendations.append("เทรน PatchCore จากภาพ OK ของ Product ID นี้ หรือเปิดใช้ AI Vision Judge เพื่อยืนยันร่วมกัน")
         else:
             preliminary = "OK"
             if pc_ready:
@@ -243,11 +247,11 @@ class DecisionEngine:
                 "model": judge.get("model", "NOT_CONFIGURED"),
             },
             "yolo": {
-                "status": "AVAILABLE" if yolo_ready else ("ERROR" if ai_result.get("yolo_error") else "NOT_AVAILABLE"),
-                "assessment": "NOT_AVAILABLE" if not yolo_ready else ("NOK" if defect_boxes else "OK"),
+                "status": "READY" if yolo_ready else ("ERROR" if ai_result.get("yolo_error") else "NOT_READY"),
+                "assessment": "NOT_READY" if not yolo_ready else ("NOK" if defect_boxes else "NO_DEFECT_BOX"),
                 "defect_count": len(defect_boxes),
                 "ok_count": len(ok_boxes),
-                "detail": f"ตรวจจับ {len(defect_boxes)} ตำหนิ" if yolo_ready else "NOT_AVAILABLE (ไม่มีไฟล์โมเดล YOLO .pt)",
+                "detail": f"ตรวจจับ {len(defect_boxes)} ตำหนิ (yolo_detection)" if yolo_ready else "NOT_READY (ยังไม่มี YOLO Dataset/Weights — ใช้ AI Vision ช่วย Pre-Annotation ได้ใน Training Center)",
             },
             "opencv": {
                 "status": "AVAILABLE",
@@ -264,10 +268,34 @@ class DecisionEngine:
             },
         }
 
+        evidence_fusion = {
+            "fusion_policy": "NO_CONFIDENCE_AVERAGING_STRICT_EVIDENCE_RULES",
+            "ai_vision_evidence": model_assessments["ai_vision"],
+            "yolo_evidence": {**model_assessments["yolo"], "zero_boxes_is_not_auto_pass": True},
+            "patchcore_evidence": model_assessments["patchcore"],
+            "opencv_evidence": model_assessments["opencv"],
+            "metrology_evidence": {
+                "calibrated": bool(measurement_result.get("calibrated", False)),
+                "defect_only_mode": bool(measurement_result.get("defect_only_mode", True)),
+                "within_tolerance": measurement_result.get("within_tolerance"),
+                "width_mm": measurement_result.get("width_mm"),
+                "height_mm": measurement_result.get("height_mm"),
+                "tolerance_mm": measurement_result.get("tolerance_mm"),
+            },
+            "product_qa_criteria": {
+                "product_id": product_info.get("product_id") or "GENERAL",
+                "product_category": (product_standard or {}).get("product_category", "GENERAL"),
+                "max_allowed_defects": max_allowed,
+                "critical_zones_count": len((product_standard or {}).get("critical_zones") or []),
+                "defect_criteria": (product_standard or {}).get("defect_criteria") or [],
+            },
+        }
+
         extra = {
             "reasons": [r for r in reasons if r],
             "recommendations": recommendations,
             "model_assessments": model_assessments,
+            "evidence_fusion": evidence_fusion,
         }
         return final_decision, " | ".join(r for r in reasons if r), verifications, extra
 

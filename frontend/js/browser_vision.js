@@ -804,10 +804,11 @@ window.QCBrowserVision = (() => {
     const mobilenetModel = await ensureMobileNet((msg) => onProgress && onProgress(8, msg));
     const targetPid = (productId || "GENERAL").trim() || "GENERAL";
 
-    // Filter samples matching targetPid (or fallback to GENERAL / all if none specifically tagged)
-    let scoped = samples.filter((s) => (s.product_id || "GENERAL").trim() === targetPid);
+    // STRICT: Train ONLY on human-VERIFIED Ground Truth samples (exclude PENDING_REVIEW!)
+    const verifiedSamples = (samples || []).filter((s) => String(s.dataset_status || "VERIFIED").toUpperCase() === "VERIFIED" && !String(s.notes || "").includes("[PENDING_REVIEW]"));
+    let scoped = verifiedSamples.filter((s) => (s.product_id || "GENERAL").trim() === targetPid);
     if (!scoped.filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK").length) {
-      scoped = samples;
+      scoped = verifiedSamples;
     }
     const okSamples = scoped.filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK" && (s.image_data_url || s.image_url));
     const ngSamples = scoped.filter((s) => String(s.sample_type || "OK").toUpperCase() !== "OK" && (s.image_data_url || s.image_url));
@@ -1325,6 +1326,8 @@ window.QCBrowserVision = (() => {
     productInfo,
     productStandard,
     defectCriteria,
+    cameraAngle = "Front",
+    criticalZones = [],
     cvContext,
   }) {
     try {
@@ -1339,6 +1342,8 @@ window.QCBrowserVision = (() => {
           productInfo,
           productStandard,
           defectCriteria,
+          cameraAngle,
+          criticalZones,
           tolerance: productStandard?.tolerance_mm ?? null,
           cvContext,
         }),
@@ -1416,7 +1421,8 @@ window.QCBrowserVision = (() => {
     defectOnlyMode = true,
     trainingSamples = [],
     useForegroundIsolation = true,
-    onProgress = null
+    onProgress = null,
+    cameraAngle = "Front"
   ) {
     const t0 = performance.now();
     const notify = (step, txt) => { if (typeof onProgress === "function") onProgress(step, txt); };
@@ -1430,7 +1436,7 @@ window.QCBrowserVision = (() => {
     const cvAnalysis = analyzeImage(img);
     cvAnalysis.letterbox = { stripped };
 
-    notify(4, "แยกตัวชิ้นงานออกจากพื้นหลัง (Foreground Isolation)...");
+    notify(4, "แยกตัวชิ้นงานออกจากพื้นหลัง (Part-Only ROI)...");
     const fgBbox = useForegroundIsolation ? cvAnalysis.primary_object.bbox : [0, 0, img.width - 1, img.height - 1];
     const fgFound = useForegroundIsolation ? cvAnalysis.primary_object.found : true;
     const suspectClip = useForegroundIsolation ? Boolean(cvAnalysis.primary_object.suspect_clip) : false;
@@ -1438,9 +1444,10 @@ window.QCBrowserVision = (() => {
     cvAnalysis.fg_bbox = fgBbox;
     const fgDebugUrl = renderForegroundDebugDataUrl(img, fgBbox, fgFound, useForegroundIsolation, suspectClip);
 
-    // Gather matching Reference Images for this Product ID (Primary OK first!)
-    const scopedSamples = (trainingSamples || []).filter((s) => (s.product_id || "GENERAL").trim() === pid);
-    const refPool = scopedSamples.length ? scopedSamples : trainingSamples || [];
+    // Gather VERIFIED Reference Images strictly matching Product ID (Primary OK first!)
+    const verifiedPool = (trainingSamples || []).filter((s) => String(s.dataset_status || "VERIFIED").toUpperCase() === "VERIFIED" && !String(s.notes || "").includes("[PENDING_REVIEW]"));
+    const scopedSamples = verifiedPool.filter((s) => (s.product_id || "GENERAL").trim() === pid);
+    const refPool = scopedSamples.length ? scopedSamples : verifiedPool;
     const refOkSamples = refPool
       .filter((s) => String(s.sample_type || "OK").toUpperCase() === "OK" && (s.image_data_url || s.image_url))
       .sort((a, b) => Number(Boolean(b.is_primary)) - Number(Boolean(a.is_primary)));
@@ -1449,14 +1456,20 @@ window.QCBrowserVision = (() => {
     const refNgUrls = refNgSamples.map((s) => s.image_data_url || s.image_url).slice(0, 2);
 
     const settings = settingsBundle?.settings || {};
-    const defectCriteria = settingsBundle?.defect_classes || ["Scratch", "Crack", "Tear", "Dent", "Missing Part", "Surface Defect"];
-    const sensitivity = Number(settings.opencv_anomaly_sensitivity || 0.55);
-    const rawSetting = Number(settings.patchcore_threshold || 1.25);
+    const prodCal = productStandard?.calibration || {};
+    const defectCriteria = (Array.isArray(productStandard?.defect_criteria) && productStandard.defect_criteria.length)
+      ? productStandard.defect_criteria
+      : (settingsBundle?.defect_classes || QCApp.getActiveTaxonomy());
+    const sensitivity = Number(prodCal.sensitivity || settings.opencv_anomaly_sensitivity || 0.55);
+    const rawSetting = Number(prodCal.patchcore_threshold || settings.patchcore_threshold || 1.25);
     const thresholdMultiplier = rawSetting >= 0.7 && rawSetting <= 2.5 ? rawSetting : 1.25;
 
-    notify(5, "วิเคราะห์ความผิดปกติด้วย PatchCore v4 (Raw L2 + Baseline)...");
+    notify(5, "วิเคราะห์ความผิดปกติด้วย PatchCore v4 (Per-Product Calibration)...");
     const pcRes = await runPatchCoreScreening(img, fgBbox, activeModel, sensitivity, thresholdMultiplier);
-    const shapeAnalysis = evaluateShapeAnalysis(cvAnalysis.primary_object, activeModel?.shape_baseline || null, productStandard);
+    const shapeAnalysis = evaluateShapeAnalysis(cvAnalysis.primary_object, activeModel?.shape_baseline || null, {
+      ...productStandard,
+      shape_ar_tolerance: prodCal.shape_ar_tolerance || productStandard?.shape_ar_tolerance,
+    });
 
     notify(6, "ส่งภาพตรวจร่วมกับ AI Vision Judge + Reference Images...");
     const aiJudge = await fetchAIVisionJudge({
@@ -1467,6 +1480,8 @@ window.QCBrowserVision = (() => {
       productInfo,
       productStandard,
       defectCriteria,
+      cameraAngle,
+      criticalZones: productStandard?.critical_zones || [],
       cvContext: {
         sharpness: cvAnalysis.quality.sharpness_score,
         brightness: cvAnalysis.quality.brightness_mean,
@@ -1527,9 +1542,11 @@ window.QCBrowserVision = (() => {
     cvAnalysis.shape_completeness = shapeAnalysis;
     cvAnalysis.ai_vision_judge = aiJudge;
     cvAnalysis.model_assessments = verdict.model_assessments;
+    cvAnalysis.evidence_fusion = verdict.evidence_fusion;
     cvAnalysis.recommendations = verdict.recommendations;
     cvAnalysis.reference_ok_urls = refOkUrls;
     cvAnalysis.reference_ng_urls = refNgUrls;
+    cvAnalysis.camera_angle = cameraAngle;
     cvAnalysis.runtime_mode = "Standalone Cloud Mode";
     if (aiJudge?.advisory_summary_th) {
       cvAnalysis.advisory = {
@@ -1543,6 +1560,7 @@ window.QCBrowserVision = (() => {
     return {
       inspection_code: code,
       runtime_mode: "Standalone Cloud Mode",
+      camera_angle: cameraAngle,
       product_id: productInfo.product_id || "",
       part_number: productInfo.part_number || "",
       product_name: productInfo.product_name || "",
@@ -1560,7 +1578,9 @@ window.QCBrowserVision = (() => {
       reasons: verdict.reasons,
       recommendations: verdict.recommendations,
       model_assessments: verdict.model_assessments,
+      evidence_fusion: verdict.evidence_fusion,
       ai_vision_judge: aiJudge,
+      ai_vision_proposals: aiJudge?.defects || [],
       advisory: cvAnalysis.advisory || null,
       model_used: `${pcRes.model_used}${aiJudge?.available ? ` + AI Vision Judge (${aiJudge.provider})` : ""}`,
       model_ready: pcRes.ready,

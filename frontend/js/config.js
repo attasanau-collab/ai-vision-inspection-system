@@ -11,18 +11,65 @@ window.QCApp = (() => {
   const DEFAULT_SUPABASE_URL = "https://jjcatkhlwxvdnsrifkxp.supabase.co";
   const DEFAULT_SUPABASE_KEY = "sb_publishable_PSPkpueR01EY5s5WNY_fAw_tGUQ1XIG";
 
+  const DEFAULT_DEFECT_TAXONOMY = [
+    { code: "CRACK", label_th: "รอยแตก / ร้าว", default_severity: "HIGH" },
+    { code: "MISSING_PART", label_th: "ชิ้นส่วนขาดหาย", default_severity: "HIGH" },
+    { code: "SCRATCH", label_th: "รอยขีดข่วน", default_severity: "MEDIUM" },
+    { code: "DEFORMATION", label_th: "เสียรูป / บุบ / บิดงอ", default_severity: "HIGH" },
+    { code: "HOLE_MISALIGNMENT", label_th: "รู/ตำแหน่งเยื้องศูนย์", default_severity: "MEDIUM" },
+    { code: "ASSEMBLY_MISSING", label_th: "ประกอบไม่ครบ", default_severity: "HIGH" },
+    { code: "CORROSION_SURFACE", label_th: "สนิม / ผิวผิดปกติ / คราบ", default_severity: "MEDIUM" },
+    { code: "OTHER_DEFECT", label_th: "ตำหนิอื่นๆ", default_severity: "MEDIUM" },
+  ];
+
+  const DEFECT_ALIASES = {
+    crack: "CRACK",
+    fracture: "CRACK",
+    broken: "CRACK",
+    "missing part": "MISSING_PART",
+    missing_part: "MISSING_PART",
+    incomplete: "MISSING_PART",
+    tear: "MISSING_PART",
+    scratch: "SCRATCH",
+    dent: "DEFORMATION",
+    deformation: "DEFORMATION",
+    bent: "DEFORMATION",
+    misalignment: "HOLE_MISALIGNMENT",
+    "hole misalignment": "HOLE_MISALIGNMENT",
+    hole_misalignment: "HOLE_MISALIGNMENT",
+    "assembly missing": "ASSEMBLY_MISSING",
+    assembly_missing: "ASSEMBLY_MISSING",
+    corrosion: "CORROSION_SURFACE",
+    "surface defect": "CORROSION_SURFACE",
+    surface_defect: "CORROSION_SURFACE",
+    corrosion_surface: "CORROSION_SURFACE",
+    rust: "CORROSION_SURFACE",
+    other: "OTHER_DEFECT",
+    other_defect: "OTHER_DEFECT",
+  };
+
+  function normalizeDefectCode(rawLabel) {
+    const clean = String(rawLabel || "").trim();
+    if (!clean) return "OTHER_DEFECT";
+    const low = clean.toLowerCase().replace(/[-_]/g, " ").trim();
+    if (DEFECT_ALIASES[low]) return DEFECT_ALIASES[low];
+    return clean.toUpperCase().replace(/[\s-]+/g, "_");
+  }
+
+  function getActiveTaxonomy(customClasses = []) {
+    const base = DEFAULT_DEFECT_TAXONOMY.map((x) => x.code);
+    for (const c of customClasses || []) {
+      const norm = normalizeDefectCode(c);
+      if (norm && !base.includes(norm)) base.push(norm);
+    }
+    return base;
+  }
+
   const DEFAULT_SETTINGS = {
     confidence_threshold: "0.35",
     iou_threshold: "0.45",
     active_model: "best.pt",
-    defect_classes: JSON.stringify([
-      "Scratch",
-      "Crack",
-      "Dent",
-      "Missing Part",
-      "Surface Defect",
-      "Misalignment",
-    ]),
+    defect_classes: JSON.stringify(DEFAULT_DEFECT_TAXONOMY.map((x) => x.code)),
     opencv_canny_low: "60",
     opencv_canny_high: "160",
     opencv_min_area: "120",
@@ -220,9 +267,9 @@ window.QCApp = (() => {
     }
     let defectClasses = [];
     try {
-      defectClasses = JSON.parse(merged.defect_classes || "[]");
+      defectClasses = getActiveTaxonomy(JSON.parse(merged.defect_classes || "[]"));
     } catch {
-      defectClasses = ["Scratch", "Crack", "Dent", "Missing Part", "Surface Defect", "Misalignment"];
+      defectClasses = getActiveTaxonomy([]);
     }
     return { settings: merged, defect_classes: defectClasses, models: [] };
   }
@@ -331,6 +378,8 @@ window.QCApp = (() => {
         return rows.map((r) => ({
           ...r,
           image_url: r.image_data_url || r.image_url || "",
+          dataset_status: r.dataset_status || (String(r.notes || "").includes("[PENDING_REVIEW]") ? "PENDING_REVIEW" : "VERIFIED"),
+          camera_angle: r.camera_angle || "Front",
           is_primary: Boolean(r.is_primary || String(r.notes || "").includes("[PRIMARY]")),
           annotations: Array.isArray(r.annotations) ? r.annotations : [],
         }));
@@ -375,6 +424,146 @@ window.QCApp = (() => {
     localList.unshift(saved);
     writeLocal("qc_cloud_training_samples", localList.slice(0, 40));
     return { sample: saved, synced };
+  }
+
+  // ------------------------------------------------------------------
+  // Training Feedback Loop & Model Version Management (Cloud + Local)
+  // ------------------------------------------------------------------
+  async function cloudSubmitFeedbackSample(record) {
+    const pid = (record.product_id || "GENERAL").trim() || "GENERAL";
+    const aiProposals = (record.ai_vision_judge?.defects || [])
+      .filter((d) => Array.isArray(d.proposed_bbox) && d.proposed_bbox.length === 4)
+      .map((d) => ({
+        status_tag: "NOK",
+        class_name: normalizeDefectCode(d.type),
+        bbox: d.proposed_bbox,
+        source: "ai_vision_proposal",
+        severity: d.severity || "MEDIUM",
+        description: d.description || "",
+      }));
+
+    const samplePayload = {
+      product_id: pid,
+      sample_type: record.decision === "OK" ? "OK" : "NG",
+      dataset_status: "PENDING_REVIEW",
+      camera_angle: record.camera_angle || "Front",
+      image_name: `${record.inspection_code || Date.now()}.jpg`,
+      image_data_url: record.original_image_url || "",
+      image_width: record.opencv_analysis?.image_width || 0,
+      image_height: record.opencv_analysis?.image_height || 0,
+      roi_bbox: record.opencv_analysis?.fg_bbox || [],
+      ai_pre_annotations: aiProposals,
+      annotations: aiProposals,
+      source_inspection_code: record.inspection_code || "",
+      notes: `[PENDING_REVIEW] From ${record.inspection_code || "Inspect"} (${record.decision})`,
+    };
+    return cloudAddTrainingSample(samplePayload);
+  }
+
+  async function cloudVerifyTrainingSample(sampleId, { sample_type, product_id, annotations, notes }) {
+    const list = readLocal("qc_cloud_training_samples", []);
+    const cleanType = String(sample_type || "OK").toUpperCase();
+    const cleanNotes = String(notes || "").replace(/\[PENDING_REVIEW\]\s*/g, "").trim() || `Verified ${cleanType}`;
+    const idx = list.findIndex((x) => String(x.id) === String(sampleId));
+    if (idx >= 0) {
+      list[idx] = {
+        ...list[idx],
+        sample_type: cleanType,
+        product_id: (product_id || list[idx].product_id || "GENERAL").trim() || "GENERAL",
+        dataset_status: "VERIFIED",
+        annotations: Array.isArray(annotations) ? annotations : list[idx].annotations || [],
+        notes: cleanNotes,
+      };
+      writeLocal("qc_cloud_training_samples", list);
+    }
+    try {
+      await supabaseRequest("training_samples", `?id=eq.${encodeURIComponent(sampleId)}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({
+          sample_type: cleanType,
+          product_id: (product_id || "GENERAL").trim() || "GENERAL",
+          annotations: Array.isArray(annotations) ? annotations : [],
+          notes: cleanNotes,
+        }),
+      });
+    } catch {
+      // local cache updated
+    }
+    return idx >= 0 ? list[idx] : null;
+  }
+
+  function cloudListModelVersions(productId = null) {
+    const all = readLocal("qc_model_versions", []);
+    const filtered = productId ? all.filter((m) => m.product_id === productId) : all;
+    return filtered.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+  }
+
+  async function cloudRegisterModelVersion(modelObj, { productId = "GENERAL", productCategory = "GENERAL", modelType = "patchcore", datasetVersion = "ds-1", trainingParams = {} } = {}) {
+    const pid = (productId || "GENERAL").trim() || "GENERAL";
+    const all = readLocal("qc_model_versions", []);
+    const existingForProd = all.filter((m) => m.product_id === pid && m.model_type === modelType);
+    const hasApprovedActive = existingForProd.some((m) => m.is_active && m.approval_status === "APPROVED");
+    const nextVerNum = existingForProd.length + 1;
+    const version = `v${nextVerNum}.0`;
+    const modelId = `${modelType}_${pid.replace(/[^a-zA-Z0-9_-]/g, "_")}_${version}_${Date.now().toString(36).slice(-4)}`;
+
+    // NEVER silently replace an already-approved active production model!
+    const autoActivateFirst = !hasApprovedActive;
+    const entry = {
+      model_id: modelId,
+      product_id: pid,
+      product_category: productCategory || "GENERAL",
+      model_type: modelType,
+      version,
+      dataset_version: datasetVersion,
+      training_params: trainingParams,
+      validation_metrics: {},
+      approval_status: autoActivateFirst ? "APPROVED" : "CANDIDATE",
+      is_active: autoActivateFirst,
+      created_at: new Date().toISOString(),
+      model_payload: modelObj,
+    };
+    all.unshift(entry);
+    writeLocal("qc_model_versions", all.slice(0, 20));
+
+    // Only write to active browser model store if this is the first model (no active model yet)
+    if (autoActivateFirst) {
+      await cloudSaveBrowserModel({ ...modelObj, model_id: modelId, model_version: version }, pid);
+    }
+    return entry;
+  }
+
+  async function cloudApproveModelVersion(modelId) {
+    const all = readLocal("qc_model_versions", []);
+    const target = all.find((m) => m.model_id === modelId);
+    if (!target) throw new Error("Model version not found");
+    for (const m of all) {
+      if (m.product_id === target.product_id && m.model_type === target.model_type) {
+        if (m.model_id === modelId) {
+          m.approval_status = "APPROVED";
+          m.is_active = true;
+        } else if (m.is_active) {
+          m.is_active = false;
+          m.approval_status = "ARCHIVED";
+        }
+      }
+    }
+    writeLocal("qc_model_versions", all);
+    if (target.model_payload) {
+      await cloudSaveBrowserModel({ ...target.model_payload, model_id: target.model_id, model_version: target.version }, target.product_id);
+    }
+    return target;
+  }
+
+  async function cloudSaveValidationMetrics(modelId, metrics) {
+    const all = readLocal("qc_model_versions", []);
+    const target = all.find((m) => m.model_id === modelId);
+    if (target) {
+      target.validation_metrics = { ...metrics, validated_at: new Date().toISOString() };
+      writeLocal("qc_model_versions", all);
+    }
+    return target;
   }
 
   async function cloudDeleteTrainingSample(id) {
@@ -698,6 +887,9 @@ window.QCApp = (() => {
   return {
     DEFAULT_SUPABASE_URL,
     DEFAULT_SUPABASE_KEY,
+    DEFAULT_DEFECT_TAXONOMY,
+    normalizeDefectCode,
+    getActiveTaxonomy,
     isHostedOnVercelOrStatic,
     hasPythonBackend,
     getBackendUrl,
@@ -718,8 +910,14 @@ window.QCApp = (() => {
     cloudSaveBrowserModel,
     cloudListTrainingSamples,
     cloudAddTrainingSample,
+    cloudSubmitFeedbackSample,
+    cloudVerifyTrainingSample,
     cloudDeleteTrainingSample,
     cloudSetPrimarySample,
+    cloudListModelVersions,
+    cloudRegisterModelVersion,
+    cloudApproveModelVersion,
+    cloudSaveValidationMetrics,
     cloudListProducts,
     cloudSaveProduct,
     cloudDeleteProduct,

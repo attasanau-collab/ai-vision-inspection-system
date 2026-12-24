@@ -36,10 +36,10 @@
           </div>
         </div>
 
-        <!-- On-site Operator Confirm / Toggle OK or NG -->
+        <!-- On-site Operator Confirm / Toggle OK or NG + Training Feedback Loop -->
         <div id="result-override-bar" class="override-bar">
-          <div class="override-label">ยืนยันหรือสลับสถานะหน้างาน (บันทึกทันทีลง Supabase):</div>
-          <div class="grid-2" style="gap:8px;">
+          <div class="override-label">ยืนยันสถานะหน้างาน หรือส่งเข้า Training Center (รอตรวจยืนยัน Ground Truth):</div>
+          <div class="grid-2" style="gap:8px;margin-bottom:8px;">
             <button type="button" id="btn-res-confirm-ok" class="btn btn-ok-outline btn-sm">
               <i data-lucide="check-circle-2"></i>
               <span>ยืนยัน OK (ผ่าน)</span>
@@ -49,6 +49,10 @@
               <span>ยืนยัน NG (ไม่ผ่าน)</span>
             </button>
           </div>
+          <button type="button" id="btn-res-send-training" class="btn btn-secondary btn-sm btn-block">
+            <i data-lucide="graduation-cap"></i>
+            <span>ส่งเข้า Training Center (AI Pre-Annotation)</span>
+          </button>
         </div>
 
         <!-- Action Buttons Bar -->
@@ -87,13 +91,15 @@
               <button type="button" class="tab-btn" id="btn-view-original">Original</button>
             </div>
 
-            <div class="camera-stage">
+            <div class="camera-stage bbox-stage-wrap">
               <img id="res-img-annotated" alt="OK / NOK Bounding Box" />
+              <div id="res-bbox-overlay" class="bbox-overlay-layer"></div>
               <img id="res-img-heatmap" class="hidden" alt="PatchCore Anomaly Heatmap" />
               <img id="res-img-fgdebug" class="hidden" alt="Foreground Isolation Debug" />
               <div id="res-reference-pane" class="hidden" style="width:100%;height:100%;overflow:auto;padding:12px;background:#0f172a;color:#e2e8f0;"></div>
               <img id="res-img-original" class="hidden" alt="Original Image" />
             </div>
+            <div id="res-bbox-detail" class="bbox-detail-card hidden" style="margin-top:10px;"></div>
 
             <div id="res-multi-angles" class="thumb-strip hidden"></div>
           </section>

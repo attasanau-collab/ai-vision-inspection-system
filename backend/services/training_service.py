@@ -86,15 +86,16 @@ class TrainingService:
                 return {"started": False, "message": "กำลังเทรนโมเดลอยู่ในขณะนี้ กรุณารอสักครู่", "state": dict(self._state)}
 
         conn = get_connection()
+        # STRICT: Only use human-VERIFIED Ground Truth samples (exclude PENDING_REVIEW feedback!)
         if product_id and product_id != "ALL":
             rows = conn.execute(
-                "SELECT * FROM training_samples WHERE product_id = ? OR product_id = 'GENERAL' ORDER BY id ASC",
+                "SELECT * FROM training_samples WHERE (product_id = ? OR product_id = 'GENERAL') AND COALESCE(dataset_status, 'VERIFIED') = 'VERIFIED' ORDER BY id ASC",
                 (product_id,),
             ).fetchall()
             if len(rows) == 0:
-                rows = conn.execute("SELECT * FROM training_samples ORDER BY id ASC").fetchall()
+                rows = conn.execute("SELECT * FROM training_samples WHERE COALESCE(dataset_status, 'VERIFIED') = 'VERIFIED' ORDER BY id ASC").fetchall()
         else:
-            rows = conn.execute("SELECT * FROM training_samples ORDER BY id ASC").fetchall()
+            rows = conn.execute("SELECT * FROM training_samples WHERE COALESCE(dataset_status, 'VERIFIED') = 'VERIFIED' ORDER BY id ASC").fetchall()
         conn.close()
 
         samples = [dict(r) for r in rows]
@@ -156,16 +157,62 @@ class TrainingService:
                     message=msg,
                 )
 
+            # Determine next version & whether an active APPROVED model already exists for this product
+            pid_clean = (product_id or "GENERAL").strip() or "GENERAL"
+            safe_pid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in pid_clean)
+            conn_v = get_connection()
+            existing_vers = conn_v.execute(
+                "SELECT * FROM model_versions WHERE product_id = ? AND model_type = 'patchcore' ORDER BY id DESC",
+                (pid_clean,),
+            ).fetchall()
+            has_approved = any(bool(r["is_active"]) and r["approval_status"] == "APPROVED" for r in existing_vers)
+            next_num = len(existing_vers) + 1
+            ver_tag = f"v{next_num}.0"
+            model_id = f"patchcore_{safe_pid}_{ver_tag}"
+            ds_version = f"ds-{len(samples)}-{int(time.time()) % 10000}"
+            artifact_file = WEIGHTS_DIR / f"patchcore_{safe_pid}_{ver_tag}.pt"
+            conn_v.close()
+
             pc_meta = patchcore_detector.train(
                 ok_image_paths=ok_paths,
                 ng_image_paths=ng_paths,
                 progress_cb=_pc_progress,
+                product_id=pid_clean,
+                save_path=artifact_file if has_approved else None,
             )
+            # If first model (no approved active yet), also copy to versioned artifact_file for rollback history
+            if not has_approved and Path(pc_meta.get("artifact_path", "")).exists():
+                shutil.copy2(pc_meta["artifact_path"], str(artifact_file))
+
+            # Register in model_versions: CANDIDATE if an active model already exists (never auto-overwrite!)
+            conn_r = get_connection()
+            conn_r.execute(
+                """
+                INSERT OR REPLACE INTO model_versions (
+                    model_id, product_id, product_category, model_type, version,
+                    dataset_version, artifact_path, training_params_json, validation_metrics_json,
+                    approval_status, is_active, created_at
+                ) VALUES (?, ?, 'GENERAL', 'patchcore', ?, ?, ?, ?, '{}', ?, ?, ?)
+                """,
+                (
+                    model_id,
+                    pid_clean,
+                    ver_tag,
+                    ds_version,
+                    str(artifact_file),
+                    json.dumps({"backbone": patchcore_detector.backbone, "ok_samples": len(ok_paths), "ng_samples": len(ng_paths)}),
+                    "CANDIDATE" if has_approved else "APPROVED",
+                    0 if has_approved else 1,
+                    utc_now_iso(),
+                ),
+            )
+            conn_r.commit()
+            conn_r.close()
             self._update(
                 progress=88,
                 patchcore_trained=True,
-                stage="PatchCore Ready",
-                message=f"เทรน PatchCore (wide_resnet50_2) สำเร็จ! (Memory Bank {pc_meta['memory_bank_shape']})",
+                stage=f"PatchCore {ver_tag} ({'CANDIDATE - รอ Approve' if has_approved else 'APPROVED'})",
+                message=f"เทรน PatchCore {ver_tag} ({pid_clean}) สำเร็จ! {'บันทึกเป็น CANDIDATE (ยังไม่ทับโมเดลใช้งานจริงจนกว่าจะ Approve)' if has_approved else 'เปิดใช้งานเป็นโมเดลหลักแล้ว'}",
             )
 
             # Optional secondary YOLO fine-tuning ONLY if user manually drew boxes & opted in

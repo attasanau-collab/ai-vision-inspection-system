@@ -160,14 +160,16 @@
 
                 <div class="grid-2">
                   <div class="form-group">
-                    <label class="form-label" for="train-defect-class">ประเภทตำหนิ</label>
+                    <label class="form-label" for="train-defect-class">ประเภทตำหนิ (Shared Defect Taxonomy)</label>
                     <select id="train-defect-class" class="form-select">
-                      <option value="Scratch">Scratch (รอยขีดข่วน)</option>
-                      <option value="Crack">Crack (รอยแตก)</option>
-                      <option value="Dent">Dent (รอยบุบ)</option>
-                      <option value="Missing Part">Missing Part (ชิ้นส่วนหาย)</option>
-                      <option value="Surface Defect">Surface Defect (ความผิดปกติบนผิว)</option>
-                      <option value="Misalignment">Misalignment (วางตำแหน่งผิด)</option>
+                      <option value="CRACK">CRACK (รอยแตก / ร้าว)</option>
+                      <option value="MISSING_PART">MISSING_PART (ชิ้นส่วนขาดหาย)</option>
+                      <option value="SCRATCH">SCRATCH (รอยขีดข่วน)</option>
+                      <option value="DEFORMATION">DEFORMATION (เสียรูป / บุบ)</option>
+                      <option value="HOLE_MISALIGNMENT">HOLE_MISALIGNMENT (รู/ตำแหน่งเยื้องศูนย์)</option>
+                      <option value="ASSEMBLY_MISSING">ASSEMBLY_MISSING (ประกอบไม่ครบ)</option>
+                      <option value="CORROSION_SURFACE">CORROSION_SURFACE (สนิม / ผิวผิดปกติ)</option>
+                      <option value="OTHER_DEFECT">OTHER_DEFECT (ตำหนิอื่นๆ)</option>
                     </select>
                   </div>
                   <div class="form-group">
@@ -220,10 +222,22 @@
           </details>
         </section>
 
-        <!-- Saved Training Dataset Gallery -->
+        <!-- Pending Review Queue (Feedback Loop — strictly separated from Ground Truth!) -->
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title"><i data-lucide="images"></i> ชุดภาพตัวอย่างสำหรับเทรน (Training Dataset)</h2>
+            <h2 class="card-title"><i data-lucide="inbox"></i> คิวรอตรวจสอบจากหน้างาน (Pending Feedback Queue)</h2>
+            <span id="pending-count-badge" class="badge badge-review">0 รอตรวจ</span>
+          </div>
+          <p class="form-hint" style="margin:0 0 10px;">ภาพที่ส่งมาจากหน้า Inspect/Result จะยังไม่ถูกนำไปเทรนจนกว่ามนุษย์จะตรวจกรอบ Pre-Annotation และกด <strong>ยืนยันเข้า Ground Truth</strong></p>
+          <div id="pending-samples-list" class="stack-12">
+            <div class="form-hint">ไม่มีภาพรอตรวจสอบ</div>
+          </div>
+        </section>
+
+        <!-- Saved Verified Ground Truth Dataset Gallery -->
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="images"></i> ชุดข้อมูล Ground Truth ที่ยืนยันแล้ว (Verified Dataset)</h2>
             <div style="display:flex;gap:6px;">
               <button type="button" id="btn-clear-all-samples" class="btn btn-danger-outline btn-sm">ล้างทั้งหมด</button>
               <button type="button" id="btn-refresh-samples" class="btn btn-secondary btn-sm">รีเฟรช</button>
@@ -231,6 +245,18 @@
           </div>
           <div id="training-samples-list" class="grid-2-desktop" style="display:grid;gap:10px;">
             <div class="form-hint">กำลังโหลดภาพตัวอย่าง...</div>
+          </div>
+        </section>
+
+        <!-- Model Version Management & Rollback -->
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><i data-lucide="git-branch"></i> Model Version Management & Rollback</h2>
+            <button type="button" id="btn-refresh-versions" class="btn btn-secondary btn-sm">รีเฟรช</button>
+          </div>
+          <p class="form-hint" style="margin:0 0 10px;">โมเดลที่เทรนใหม่จะบันทึกเป็น <strong>CANDIDATE</strong> โดยไม่ทับโมเดลใช้งานจริงอัตโนมัติ — กด <strong>Approve</strong> หลังตรวจ Validation หรือกด <strong>Rollback</strong> เพื่อย้อนกลับเวอร์ชันก่อนหน้า</p>
+          <div id="model-versions-list" class="stack-12">
+            <div class="form-hint">ยังไม่มีประวัติเวอร์ชันโมเดล</div>
           </div>
         </section>
       </div>
@@ -311,9 +337,23 @@
               </div>
             </div>
 
-            <div class="form-group">
-              <label class="form-label" for="prod-name">Product Name *</label>
-              <input id="prod-name" class="form-input" required placeholder="เช่น เกลียวอลูมิเนียม M12" />
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label" for="prod-name">Product Name *</label>
+                <input id="prod-name" class="form-input" required placeholder="เช่น เกลียวอลูมิเนียม M12" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="prod-category">Product Category (ประเภทอะไหล่)</label>
+                <select id="prod-category" class="form-select">
+                  <option value="GENERAL">GENERAL (ทั่วไป)</option>
+                  <option value="Metal Part">Metal Part (ชิ้นส่วนโลหะ)</option>
+                  <option value="Plastic Molding">Plastic Molding (งานฉีดพลาสติก)</option>
+                  <option value="PCB / Electronics">PCB / Electronics (แผงวงจร)</option>
+                  <option value="Packaging">Packaging (บรรจุภัณฑ์/ซอง)</option>
+                  <option value="Rubber / Seal">Rubber / Seal (ยาง/ซีล)</option>
+                  <option value="Assembly">Assembly (ชุดประกอบ)</option>
+                </select>
+              </div>
             </div>
 
             <div class="grid-2">
@@ -324,6 +364,28 @@
               <div class="form-group">
                 <label class="form-label" for="prod-wo">Work Order</label>
                 <input id="prod-wo" class="form-input" placeholder="เช่น WO-2026-A1" />
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label" for="prod-pc-thresh">Per-Product PatchCore Threshold (× Baseline)</label>
+                <input id="prod-pc-thresh" type="number" step="0.05" min="0.85" max="2.20" class="form-input" value="1.25" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="prod-ar-tol">Per-Product Shape AR Tolerance (%)</label>
+                <input id="prod-ar-tol" type="number" step="1" min="10" max="60" class="form-input" value="24" />
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="form-group">
+                <label class="form-label" for="prod-critical-zones">Critical Inspection Zones (คั่นด้วย ,)</label>
+                <input id="prod-critical-zones" class="form-input" placeholder="เช่น Seal Edge, Mounting Holes, Center Surface" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="prod-defect-criteria">Defect Criteria เฉพาะสินค้า (คั่นด้วย ,)</label>
+                <input id="prod-defect-criteria" class="form-input" placeholder="เช่น CRACK, MISSING_PART, SCRATCH, DEFORMATION" />
               </div>
             </div>
 
@@ -439,8 +501,8 @@
             </div>
 
             <div class="form-group">
-              <label class="form-label" for="set-defect-classes">Defect Classes (คั่นด้วยเครื่องหมายจุลภาค ,)</label>
-              <input id="set-defect-classes" class="form-input" value="Scratch, Crack, Dent, Missing Part, Surface Defect, Misalignment" />
+              <label class="form-label" for="set-defect-classes">Shared Defect Taxonomy Classes (เพิ่มคลาสใหม่ได้โดยคั่นด้วย ,)</label>
+              <input id="set-defect-classes" class="form-input" value="CRACK, MISSING_PART, SCRATCH, DEFORMATION, HOLE_MISALIGNMENT, ASSEMBLY_MISSING, CORROSION_SURFACE, OTHER_DEFECT" />
             </div>
 
             <div class="grid-4">

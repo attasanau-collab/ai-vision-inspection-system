@@ -78,6 +78,11 @@ ALTER TABLE public.products ADD COLUMN IF NOT EXISTS standard_height_mm DOUBLE P
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS tolerance_mm DOUBLE PRECISION DEFAULT 2.0;
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS pixels_per_mm DOUBLE PRECISION DEFAULT 0.0;
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS defect_only_mode BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS product_category TEXT NOT NULL DEFAULT 'GENERAL';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS critical_zones JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS defect_criteria JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS calibration JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS active_models JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '';
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -128,8 +133,37 @@ ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS image_data_url TEXT
 ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS image_width INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS image_height INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS annotations JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS dataset_status TEXT NOT NULL DEFAULT 'VERIFIED';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS camera_angle TEXT NOT NULL DEFAULT 'Front';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS roi_bbox JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS ai_pre_annotations JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS source_inspection_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS is_primary BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.training_samples ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE TABLE IF NOT EXISTS public.model_versions (
+    id BIGSERIAL PRIMARY KEY,
+    model_id TEXT NOT NULL UNIQUE,
+    product_id TEXT NOT NULL DEFAULT 'GENERAL',
+    product_category TEXT NOT NULL DEFAULT 'GENERAL',
+    model_type TEXT NOT NULL DEFAULT 'patchcore',
+    version TEXT NOT NULL,
+    dataset_version TEXT NOT NULL DEFAULT 'ds-1',
+    artifact_path TEXT NOT NULL DEFAULT '',
+    training_params JSONB NOT NULL DEFAULT '{}'::jsonb,
+    validation_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+    approval_status TEXT NOT NULL DEFAULT 'CANDIDATE',
+    is_active BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.model_versions ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'model_versions' AND policyname = 'model_versions_public_all') THEN
+        CREATE POLICY model_versions_public_all ON public.model_versions FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+    END IF;
+END $$;
 
 -- Unique constraints & indexes for upsert and filtering
 CREATE UNIQUE INDEX IF NOT EXISTS uq_products_product_id ON public.products (product_id);

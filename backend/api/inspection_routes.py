@@ -12,6 +12,7 @@ Inspection & Dashboard API Routes:
 from __future__ import annotations
 
 import json
+import shutil
 import time
 import uuid
 from datetime import datetime
@@ -26,6 +27,7 @@ from pydantic import BaseModel
 
 from backend.database import (
     RESULTS_DIR,
+    TRAINING_DIR,
     UPLOADS_DIR,
     get_all_rules,
     get_all_settings,
@@ -85,19 +87,51 @@ def _fetch_product_standard(product_id: str) -> Optional[Dict[str, Any]]:
     conn = get_connection()
     row = conn.execute("SELECT * FROM products WHERE product_id = ?", (product_id.strip(),)).fetchone()
     conn.close()
-    return dict(row) if row else None
+    if not row:
+        return None
+    d = dict(row)
+    for jkey, outkey, default in (
+        ("critical_zones_json", "critical_zones", []),
+        ("defect_criteria_json", "defect_criteria", []),
+        ("calibration_json", "calibration", {}),
+        ("active_models_json", "active_models", {}),
+    ):
+        try:
+            d[outkey] = json.loads(d.get(jkey) or json.dumps(default))
+        except Exception:
+            d[outkey] = default
+    return d
+
+
+def _fetch_active_patchcore_artifact(product_id: str) -> Optional[str]:
+    pid = (product_id or "GENERAL").strip() or "GENERAL"
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT artifact_path FROM model_versions WHERE product_id = ? AND model_type = 'patchcore' AND is_active = 1 AND approval_status = 'APPROVED' ORDER BY id DESC LIMIT 1",
+        (pid,),
+    ).fetchone()
+    if not row and pid != "GENERAL":
+        row = conn.execute(
+            "SELECT artifact_path FROM model_versions WHERE product_id = 'GENERAL' AND model_type = 'patchcore' AND is_active = 1 AND approval_status = 'APPROVED' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    conn.close()
+    if row and row["artifact_path"] and Path(row["artifact_path"]).exists():
+        return str(row["artifact_path"])
+    return None
 
 
 def _fetch_reference_samples(product_id: str) -> tuple[List[str], List[str]]:
-    """Return matching Reference OK and Reference NG local file paths for this Product ID (fallback GENERAL)."""
+    """Return matching VERIFIED Reference OK and Reference NG local file paths for this Product ID."""
     pid = product_id.strip() or "GENERAL"
     conn = get_connection()
     rows = conn.execute(
-        "SELECT image_path, sample_type FROM training_samples WHERE product_id = ? ORDER BY id DESC",
+        "SELECT image_path, sample_type, is_primary FROM training_samples WHERE product_id = ? AND COALESCE(dataset_status, 'VERIFIED') = 'VERIFIED' ORDER BY is_primary DESC, id DESC",
         (pid,),
     ).fetchall()
     if not rows:
-        rows = conn.execute("SELECT image_path, sample_type FROM training_samples ORDER BY id DESC").fetchall()
+        rows = conn.execute(
+            "SELECT image_path, sample_type, is_primary FROM training_samples WHERE COALESCE(dataset_status, 'VERIFIED') = 'VERIFIED' ORDER BY is_primary DESC, id DESC"
+        ).fetchall()
     conn.close()
     ok_paths = [r["image_path"] for r in rows if str(r["sample_type"]).upper() == "OK" and Path(r["image_path"]).exists()]
     ng_paths = [r["image_path"] for r in rows if str(r["sample_type"]).upper() != "OK" and Path(r["image_path"]).exists()]
@@ -202,8 +236,11 @@ def _hydrate_inspection(record_row: Dict[str, Any]) -> Dict[str, Any]:
         "baseline": opencv_analysis.get("patchcore_baseline") if isinstance(opencv_analysis, dict) else None,
         "shape_completeness": opencv_analysis.get("shape_completeness") if isinstance(opencv_analysis, dict) else None,
         "ai_vision_judge": opencv_analysis.get("ai_vision_judge") if isinstance(opencv_analysis, dict) else None,
+        "ai_vision_proposals": (opencv_analysis.get("ai_vision_judge") or {}).get("defects", []) if isinstance(opencv_analysis, dict) else [],
         "advisory": opencv_analysis.get("advisory") if isinstance(opencv_analysis, dict) else None,
         "model_assessments": opencv_analysis.get("model_assessments") if isinstance(opencv_analysis, dict) else None,
+        "evidence_fusion": opencv_analysis.get("evidence_fusion") if isinstance(opencv_analysis, dict) else None,
+        "camera_angle": record_row.get("camera_angle") or (opencv_analysis.get("camera_angle") if isinstance(opencv_analysis, dict) else "Front") or "Front",
         "reasons": opencv_analysis.get("reasons") if isinstance(opencv_analysis, dict) else [],
         "recommendations": opencv_analysis.get("recommendations") if isinstance(opencv_analysis, dict) else [],
         "reference_ok_urls": opencv_analysis.get("reference_ok_urls") if isinstance(opencv_analysis, dict) else [],
@@ -254,6 +291,7 @@ async def run_inspection(
     product_name: str = Form(default=""),
     material: str = Form(default=""),
     work_order: str = Form(default=""),
+    camera_angle: str = Form(default="Front"),
     defect_only_mode: Optional[str] = Form(default=None),
     inspection_mode: Optional[str] = Form(default=None),
     use_foreground_isolation: Optional[str] = Form(default=None),
@@ -366,13 +404,17 @@ async def run_inspection(
         else {"model_ready": False, "model_name": "", "status_message": "YOLO not selected", "error": None, "boxes": [], "defect_count": 0, "ok_count": 0, "avg_confidence": 0.0, "max_confidence": 0.0}
     )
 
-    pc_thresh_mult = float(settings.get("patchcore_threshold", "1.25"))
+    prod_cal = (product_standard or {}).get("calibration") or {}
+    pc_thresh_mult = float(prod_cal.get("patchcore_threshold") or settings.get("patchcore_threshold", "1.25"))
+    active_pc_artifact = _fetch_active_patchcore_artifact(product_info["product_id"])
     pc_res = (
         patchcore_detector.predict(
             image_bgr,
-            sensitivity=sensitivity,
+            sensitivity=float(prod_cal.get("sensitivity") or sensitivity),
             use_foreground_isolation=fg_iso_enabled,
             threshold_multiplier=pc_thresh_mult,
+            product_id=product_info["product_id"] or "GENERAL",
+            artifact_path=active_pc_artifact,
         )
         if run_patchcore
         else {
@@ -486,7 +528,8 @@ async def run_inspection(
         reference_ng_paths=ref_ng_paths,
         product_info=product_info,
         product_standard=product_standard,
-        defect_criteria=defect_criteria,
+        defect_criteria=(product_standard or {}).get("defect_criteria") or defect_criteria,
+        camera_angle=camera_angle.strip() or "Front",
         cv_context={
             "sharpness": opencv_result.get("quality", {}).get("sharpness_score"),
             "brightness": opencv_result.get("quality", {}).get("brightness_mean"),
@@ -545,10 +588,12 @@ async def run_inspection(
 
     opencv_result["ai_vision_judge"] = ai_judge_res
     opencv_result["model_assessments"] = verdict_extra["model_assessments"]
+    opencv_result["evidence_fusion"] = verdict_extra["evidence_fusion"]
     opencv_result["reasons"] = verdict_extra["reasons"]
     opencv_result["recommendations"] = verdict_extra["recommendations"]
     opencv_result["reference_ok_urls"] = ref_ok_urls
     opencv_result["reference_ng_urls"] = ref_ng_urls
+    opencv_result["camera_angle"] = camera_angle.strip() or "Front"
     if ai_judge_res.get("advisory_summary_th"):
         opencv_result["advisory"] = {
             "advisory_summary_th": ai_judge_res["advisory_summary_th"],
@@ -607,12 +652,12 @@ async def run_inspection(
     cur.execute(
         """
         INSERT INTO inspection_records (
-            inspection_code, product_id, part_number, product_name, material, work_order,
+            inspection_code, product_id, part_number, product_name, material, work_order, camera_angle,
             original_image_path, annotated_image_path, multi_angle_paths,
             decision, decision_reason, model_used, model_ready,
             defect_count, ok_region_count, avg_confidence,
             opencv_summary, processing_time_ms, defect_only_mode, synced_supabase, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         """,
         (
             insp_code,
@@ -621,6 +666,7 @@ async def run_inspection(
             product_info["product_name"],
             product_info["material"],
             product_info["work_order"],
+            camera_angle.strip() or "Front",
             str(orig_path),
             str(annotated_path),
             json.dumps(extra_paths),
@@ -834,6 +880,76 @@ def override_inspection_decision(inspection_id: str, body: DecisionOverrideReque
         conn2.close()
         hydrated["synced_supabase"] = True
     return hydrated
+
+
+@router.post("/inspection/result/{inspection_id}/send-to-training")
+def send_inspection_to_training(inspection_id: str):
+    """Training Feedback Loop: Send an inspection into Training Center as PENDING_REVIEW (strictly separated from Ground Truth)."""
+    rec = get_inspection_result(inspection_id)
+    orig_src = Path(rec.get("original_image_path") or "")
+    if not orig_src.exists():
+        raise HTTPException(status_code=404, detail="Original inspection image not found on disk.")
+
+    dest_name = f"fb_{rec['inspection_code']}_{uuid.uuid4().hex[:5]}.jpg"
+    dest_path = TRAINING_DIR / dest_name
+    shutil.copy2(str(orig_src), str(dest_path))
+
+    img = cv2.imread(str(dest_path))
+    ih, iw = img.shape[:2] if img is not None else (0, 0)
+
+    # Pre-populate AI Vision Proposals as pre-annotations (NEVER auto-verified!)
+    ai_proposals = []
+    for d in (rec.get("ai_vision_proposals") or []):
+        pb = d.get("proposed_bbox")
+        if pb and len(pb) == 4:
+            ai_proposals.append({
+                "status_tag": "NOK",
+                "class_name": d.get("type", "OTHER_DEFECT"),
+                "bbox": pb,
+                "source": "ai_vision_proposal",
+                "severity": d.get("severity", "MEDIUM"),
+                "description": d.get("description", ""),
+            })
+
+    fg_bbox = (rec.get("opencv_analysis") or {}).get("foreground_isolation", {}).get("bbox", [])
+    suggested_type = "OK" if rec.get("decision") == "OK" else "NG"
+    now = utc_now_iso()
+
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO training_samples (
+            product_id, image_path, image_width, image_height, sample_type,
+            dataset_status, camera_angle, roi_bbox_json, ai_pre_annotations_json,
+            source_inspection_code, is_primary, annotations_json, notes, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?, ?, 0, ?, ?, ?)
+        """,
+        (
+            rec.get("product_id") or "GENERAL",
+            str(dest_path),
+            iw,
+            ih,
+            suggested_type,
+            rec.get("camera_angle") or "Front",
+            json.dumps(fg_bbox),
+            json.dumps(ai_proposals, ensure_ascii=False),
+            rec.get("inspection_code") or "",
+            json.dumps(ai_proposals, ensure_ascii=False),
+            f"[PENDING_REVIEW] From {rec.get('inspection_code')} ({rec.get('decision')})",
+            now,
+        ),
+    )
+    sample_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return {
+        "submitted": True,
+        "sample_id": sample_id,
+        "dataset_status": "PENDING_REVIEW",
+        "product_id": rec.get("product_id") or "GENERAL",
+        "ai_pre_annotations_count": len(ai_proposals),
+    }
 
 
 @router.get("/inspection/result/{inspection_id}/pdf")

@@ -9,3 +9,4 @@ from .training_service import training_service
 from .pdf_exporter import generate_inspection_pdf
 from .supabase_sync import supabase_sync
 from .ai_vision_judge import ai_vision_judge
+from .defect_taxonomy import DEFAULT_TAXONOMY, get_active_taxonomy, normalize_defect_code, is_high_risk_defect

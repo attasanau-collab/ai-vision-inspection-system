@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from backend.database import WEIGHTS_DIR
+from .defect_taxonomy import normalize_defect_code
 
 logger = logging.getLogger(__name__)
 
@@ -160,20 +161,22 @@ class YOLODetector:
                 for (x1, y1, x2, y2), conf, cls_id in zip(boxes_xyxy, confs, clss):
                     raw_name = str(names.get(int(cls_id), f"Class_{cls_id}")).strip()
                     is_ok = raw_name.lower().replace(" ", "_") in OK_CLASS_NAMES or raw_name.lower().startswith("ok")
+                    canonical_name = "OK" if is_ok else normalize_defect_code(raw_name, allow_custom=True)
                     status_tag = "OK" if is_ok else "NOK"
                     xyxy = [round(float(x1), 1), round(float(y1), 1), round(float(x2), 1), round(float(y2), 1)]
                     area_px = max(0.0, float((x2 - x1) * (y2 - y1)))
                     c_val = round(float(conf), 4)
 
                     det = {
-                        "label": raw_name,
-                        "class_name": raw_name,
+                        "label": canonical_name,
+                        "class_name": canonical_name,
+                        "raw_label": raw_name,
                         "status_tag": status_tag,
                         "confidence": c_val,
                         "xyxy": xyxy,
                         "bbox": xyxy,
                         "area_px": round(area_px, 1),
-                        "source": "yolo",
+                        "source": "yolo_detection",
                     }
                     boxes.append(det)
                     conf_sum += c_val

@@ -339,8 +339,12 @@ window.QCDecisionEngine = (() => {
       reasons.push(`AI Vision Judge ไม่มั่นใจ: ${(aiJudge.uncertainties || []).join(", ")}`);
       recommendations.push("ถ่ายภาพใหม่ให้เห็นรายละเอียดชิ้นงานชัดเจน");
     }
-    // 5. All QA Criteria Passed -> OK
-    else {
+    // 5. All QA Criteria Passed -> OK (NEVER treat YOLO=0 alone as OK without PatchCore or AI Vision corroboration!)
+    else if (yoloReady && !pcReady && !(judgeAvail && judgeAssess === "OK" && judgeConf >= 0.75)) {
+      preliminary = "REVIEW";
+      reasons.push("YOLO ไม่พบกรอบตำหนิ แต่ยังไม่มี PatchCore หรือ AI Vision Judge ยืนยัน (ห้ามถือว่าไม่พบตำหนิใน YOLO เท่ากับผ่านอัตโนมัติ)");
+      recommendations.push("เทรน PatchCore จากภาพ OK ของ Product ID นี้ หรือเปิดใช้ AI Vision Judge เพื่อยืนยันร่วมกัน");
+    } else {
       preliminary = "OK";
       if (pcReady) {
         reasons.push(`PatchCore ผ่านเกณฑ์ Calibration (Raw L2=${fmtNum(patchcore.score)} < Th ${fmtNum(patchcore.effective_threshold)}, ${base.baseline_ratio || "-"}× OK Baseline)`);
@@ -408,11 +412,11 @@ window.QCDecisionEngine = (() => {
         model: aiJudge?.model || "NOT_CONFIGURED",
       },
       yolo: {
-        status: yolo?.status || (yoloReady ? "AVAILABLE" : "NOT_AVAILABLE"),
-        assessment: !yoloReady ? "NOT_AVAILABLE" : defectBoxes.length > 0 ? "NOK" : "OK",
+        status: yoloReady ? "READY" : yolo?.error ? "ERROR" : "NOT_READY",
+        assessment: !yoloReady ? "NOT_READY" : defectBoxes.length > 0 ? "NOK" : "NO_DEFECT_BOX",
         defect_count: defectBoxes.length,
         ok_count: (yolo?.ok_boxes || []).length,
-        detail: yoloReady ? `ตรวจจับ ${defectBoxes.length} ตำหนิ` : "NOT_AVAILABLE (ไม่มีไฟล์โมเดล YOLO .pt บนโหมดนี้)",
+        detail: yoloReady ? `ตรวจจับ ${defectBoxes.length} ตำหนิ (yolo_detection)` : "NOT_READY (ยังไม่มี YOLO Dataset/Weights — ใช้ AI Vision ช่วย Pre-Annotation ได้ใน Training Center)",
       },
       opencv: {
         status: "AVAILABLE",
@@ -429,6 +433,29 @@ window.QCDecisionEngine = (() => {
       },
     };
 
+    const evidenceFusion = {
+      fusion_policy: "NO_CONFIDENCE_AVERAGING_STRICT_EVIDENCE_RULES",
+      ai_vision_evidence: modelAssessments.ai_vision,
+      yolo_evidence: { ...modelAssessments.yolo, zero_boxes_is_not_auto_pass: true },
+      patchcore_evidence: modelAssessments.patchcore,
+      opencv_evidence: modelAssessments.opencv,
+      metrology_evidence: {
+        calibrated: Boolean(measurement?.calibrated),
+        defect_only_mode: Boolean(measurement?.defect_only_mode),
+        within_tolerance: measurement?.within_tolerance ?? null,
+        width_mm: measurement?.width_mm ?? null,
+        height_mm: measurement?.height_mm ?? null,
+        tolerance_mm: measurement?.tolerance_mm ?? null,
+      },
+      product_qa_criteria: {
+        product_id: productInfo?.product_id || "GENERAL",
+        product_category: productStandard?.product_category || "GENERAL",
+        max_allowed_defects: maxAllowed,
+        critical_zones_count: Array.isArray(productStandard?.critical_zones) ? productStandard.critical_zones.length : 0,
+        defect_criteria: productStandard?.defect_criteria || [],
+      },
+    };
+
     return {
       decision: finalDecision,
       decision_reason: reasons.join(" | "),
@@ -436,6 +463,7 @@ window.QCDecisionEngine = (() => {
       recommendations,
       verifications,
       model_assessments: modelAssessments,
+      evidence_fusion: evidenceFusion,
     };
   }
 

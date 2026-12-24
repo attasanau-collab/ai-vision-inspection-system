@@ -672,6 +672,69 @@ img {
   margin-bottom: 8px;
 }
 
+.bbox-stage-wrap {
+  position: relative;
+}
+
+.bbox-overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.bbox-hotspot {
+  position: absolute;
+  pointer-events: auto;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.bbox-hotspot.source-yolo {
+  border: 2.5px solid #dc2626;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.bbox-hotspot.source-yolo.tag-ok {
+  border-color: #16a34a;
+  background: rgba(22, 163, 74, 0.08);
+}
+
+.bbox-hotspot.source-ai-proposal {
+  border: 2.5px dashed #d97706;
+  background: rgba(217, 119, 6, 0.10);
+}
+
+.bbox-hotspot.selected {
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.45);
+}
+
+.bbox-hotspot-tag {
+  position: absolute;
+  top: -20px;
+  left: -2px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fff;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.bbox-hotspot.source-yolo .bbox-hotspot-tag { background: #dc2626; }
+.bbox-hotspot.source-yolo.tag-ok .bbox-hotspot-tag { background: #16a34a; }
+.bbox-hotspot.source-ai-proposal .bbox-hotspot-tag { background: #d97706; }
+
+.bbox-detail-card {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+
 .btn-danger-outline {
   background: var(--surface);
   color: var(--ng-text);

@@ -11,6 +11,7 @@
 
   // Annotator State
   let currentFile = null;
+  let editingPendingSampleId = null;
   let loadedImg = null;
   let boxes = [];
   let drawTag = "NOK";
@@ -39,7 +40,7 @@
 
     if (window.location.hash === "#train") activateTab("train");
     if (window.location.hash === "#ai") activateTab("connection");
-    await Promise.all([loadTrainingSamples(), loadTrainingStatus(), loadProducts(), loadSettings(), refreshAIVisionBadge()]);
+    await Promise.all([loadTrainingSamples(), loadTrainingStatus(), loadModelVersions(), loadProducts(), loadSettings(), refreshAIVisionBadge()]);
   });
 
   function bindTabs() {
@@ -183,6 +184,7 @@
     document.getElementById("btn-save-sample").addEventListener("click", saveTrainingSample);
     document.getElementById("btn-start-training").addEventListener("click", startTraining);
     document.getElementById("btn-refresh-samples").addEventListener("click", loadTrainingSamples);
+    document.getElementById("btn-refresh-versions")?.addEventListener("click", loadModelVersions);
     document.getElementById("upload-pt-input").addEventListener("change", uploadWeightsFile);
 
     // Zero-Draw Quick Batch Upload Buttons (OK & NG)
@@ -328,11 +330,46 @@
   };
 
   async function saveTrainingSample() {
+    const sampleType = document.getElementById("train-sample-type").value;
+    const targetPid = document.getElementById("train-product-id")?.value || "GENERAL";
+
+    // Case A: Promoting an existing PENDING_REVIEW feedback sample to VERIFIED Ground Truth!
+    if (editingPendingSampleId) {
+      const btn = document.getElementById("btn-save-sample");
+      btn.disabled = true;
+      try {
+        if (usePythonBackend) {
+          await QCApp.apiFetch(`/api/training/samples/${editingPendingSampleId}/verify`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sample_type: sampleType, product_id: targetPid, annotations: boxes }),
+          });
+        } else {
+          await QCApp.cloudVerifyTrainingSample(editingPendingSampleId, {
+            sample_type: sampleType,
+            product_id: targetPid,
+            annotations: boxes,
+          });
+        }
+        QCApp.showToast(`ยืนยันภาพเข้า Ground Truth Dataset (${sampleType}) สำเร็จ!`, "success");
+        editingPendingSampleId = null;
+        loadedImg = null;
+        boxes = [];
+        drawEmptyCanvas();
+        renderBoxesList();
+        await Promise.all([loadTrainingSamples(), loadTrainingStatus()]);
+      } catch (err) {
+        QCApp.showToast(err.message, "error", 5000);
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+
     if (!currentFile) {
       QCApp.showToast("กรุณาเลือกหรือถ่ายภาพก่อนบันทึก", "warning");
       return;
     }
-    const sampleType = document.getElementById("train-sample-type").value;
     if (sampleType === "NG" && boxes.length === 0) {
       QCApp.showToast("ภาพ NG ควรวาดกรอบสี่เหลี่ยมสีแดงชี้จุดเสียอย่างน้อย 1 จุด", "warning");
       return;
@@ -344,25 +381,26 @@
       if (usePythonBackend) {
         const fd = new FormData();
         fd.append("file", currentFile);
-        fd.append("product_id", "GENERAL");
+        fd.append("product_id", targetPid);
         fd.append("sample_type", sampleType);
         fd.append("annotations_json", JSON.stringify(boxes));
         await QCApp.apiFetch("/api/training/samples", { method: "POST", body: fd });
-        QCApp.showToast("บันทึกภาพตัวอย่างเข้าชุดเทรนแล้ว", "success");
+        QCApp.showToast("บันทึกภาพตัวอย่างเข้า Ground Truth แล้ว", "success");
       } else {
         const compressed = await QCBrowserVision.compressImage(currentFile, 640, 0.78);
         const { synced } = await QCApp.cloudAddTrainingSample({
-          product_id: "GENERAL",
+          product_id: targetPid,
           sample_type: sampleType,
+          dataset_status: "VERIFIED",
           image_name: currentFile.name || `sample_${Date.now()}.jpg`,
           image_data_url: compressed.dataUrl,
           image_width: compressed.width,
           image_height: compressed.height,
           annotations: boxes,
-          notes: "",
+          notes: "Manual Annotated Ground Truth",
         });
         QCApp.showToast(
-          synced ? "บันทึกภาพตัวอย่างลง Supabase สำเร็จ" : "บันทึกภาพตัวอย่างแล้ว (อัปเดต supabase/schema.sql เพื่อซิงก์คลาวด์)",
+          synced ? "บันทึกภาพตัวอย่างลง Supabase สำเร็จ" : "บันทึกภาพตัวอย่างแล้ว",
           "success"
         );
       }
@@ -383,12 +421,45 @@
   async function loadTrainingSamples() {
     const wrap = document.getElementById("training-samples-list");
     try {
-      let items = [];
+      let allItems = [];
       if (usePythonBackend) {
         const data = await QCApp.apiFetch("/api/training/samples");
-        items = data.items || [];
+        allItems = data.items || [];
       } else {
-        items = await QCApp.cloudListTrainingSamples();
+        allItems = await QCApp.cloudListTrainingSamples();
+      }
+      window._cachedTrainingSamples = allItems;
+
+      const isPending = (x) => String(x.dataset_status || "").toUpperCase() === "PENDING_REVIEW" || String(x.notes || "").includes("[PENDING_REVIEW]");
+      const pendingItems = allItems.filter(isPending);
+      const items = allItems.filter((x) => !isPending(x));
+
+      // Render Pending Feedback Queue (strictly separated from Ground Truth!)
+      const pendingBadge = document.getElementById("pending-count-badge");
+      const pendingWrap = document.getElementById("pending-samples-list");
+      if (pendingBadge) pendingBadge.textContent = `${pendingItems.length} รอตรวจ`;
+      if (pendingWrap) {
+        if (!pendingItems.length) {
+          pendingWrap.innerHTML = `<div class="form-hint">ไม่มีภาพรอตรวจสอบ — กด "ส่งเข้า Training Center" จากหน้า Inspect หรือ Result เพื่อส่งภาพมาตรวจยืนยัน</div>`;
+        } else {
+          pendingWrap.innerHTML = pendingItems
+            .map((s) => {
+              const thumbSrc = QCApp.mediaUrl(s.image_url || s.image_data_url || "");
+              const preCnt = (s.ai_pre_annotations || s.annotations || []).length;
+              return `
+                <div class="list-row">
+                  ${thumbSrc ? `<img class="list-thumb" src="${QCApp.escapeHtml(thumbSrc)}" alt="Pending" />` : `<div class="list-thumb">IMG</div>`}
+                  <div class="list-meta">
+                    <div class="list-title">${QCApp.escapeHtml(s.product_id || "GENERAL")} · ${QCApp.escapeHtml(s.sample_type)} <span class="badge badge-review">PENDING_REVIEW</span></div>
+                    <div class="list-sub">มุม: ${QCApp.escapeHtml(s.camera_angle || "Front")} · AI Pre-Boxes: ${preCnt} · ${QCApp.escapeHtml(s.source_inspection_code || `#${s.id}`)}</div>
+                  </div>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="window._reviewPendingSample('${s.id}')">ตรวจ/แก้กรอบ</button>
+                  <button type="button" class="btn btn-ok btn-sm" onclick="window._quickVerifyPending('${s.id}','OK')">ยืนยัน OK</button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" onclick="window._deleteSample('${s.id}')">ลบ</button>
+                </div>`;
+            })
+            .join("");
+        }
       }
 
       const minImgs = Math.min(10, Number(document.getElementById("set-min-train")?.value || 10));
@@ -442,6 +513,138 @@
       wrap.innerHTML = `<div class="form-hint">ไม่สามารถโหลดชุดภาพเทรนได้</div>`;
     }
   }
+
+  window._reviewPendingSample = (id) => {
+    const s = (window._cachedTrainingSamples || []).find((x) => String(x.id) === String(id));
+    if (!s) return;
+    editingPendingSampleId = s.id;
+    currentFile = null;
+    const detailsEl = document.querySelector("#panel-train details");
+    if (detailsEl) detailsEl.open = true;
+    const pidSel = document.getElementById("train-product-id");
+    if (pidSel && s.product_id) pidSel.value = s.product_id;
+    document.getElementById("train-sample-type").value = s.sample_type === "OK" ? "OK" : "NG";
+
+    const preBoxes = (s.ai_pre_annotations && s.ai_pre_annotations.length ? s.ai_pre_annotations : s.annotations) || [];
+    boxes = preBoxes.map((b) => ({
+      status_tag: b.status_tag || "NOK",
+      class_name: QCApp.normalizeDefectCode(b.class_name || b.type || "OTHER_DEFECT"),
+      bbox: b.bbox || b.proposed_bbox || [0.2, 0.2, 0.5, 0.5],
+      source: b.source || "ai_vision_proposal",
+    }));
+
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      loadedImg = img;
+      const canvas = document.getElementById("annotator-canvas");
+      const maxW = 900;
+      const scale = img.width > maxW ? maxW / img.width : 1;
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      redrawCanvas();
+      renderBoxesList();
+      document.getElementById("annotator-hint").textContent =
+        `กำลังตรวจยืนยันภาพ #${s.id} (โหลด AI Pre-Annotations ${boxes.length} กรอบ) — แก้ไขกรอบ/ประเภทแล้วกด 'บันทึกภาพพร้อมกรอบ' เพื่อยืนยันเข้า Ground Truth`;
+      canvas.scrollIntoView({ behavior: "smooth", block: "center" });
+    };
+    img.src = QCApp.mediaUrl(s.image_url || s.image_data_url || "");
+  };
+
+  window._quickVerifyPending = async (id, verifiedType) => {
+    const s = (window._cachedTrainingSamples || []).find((x) => String(x.id) === String(id));
+    if (!s) return;
+    try {
+      if (usePythonBackend) {
+        await QCApp.apiFetch(`/api/training/samples/${id}/verify`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sample_type: verifiedType, product_id: s.product_id || "GENERAL", annotations: s.annotations || [] }),
+        });
+      } else {
+        await QCApp.cloudVerifyTrainingSample(id, { sample_type: verifiedType, product_id: s.product_id || "GENERAL", annotations: s.annotations || [] });
+      }
+      QCApp.showToast(`ยืนยันภาพ #${id} เป็น ${verifiedType} เข้า Ground Truth Dataset แล้ว`, "success");
+      await Promise.all([loadTrainingSamples(), loadTrainingStatus()]);
+    } catch (err) {
+      QCApp.showToast(err.message, "error");
+    }
+  };
+
+  async function loadModelVersions() {
+    const wrap = document.getElementById("model-versions-list");
+    if (!wrap) return;
+    try {
+      const items = usePythonBackend
+        ? (await QCApp.apiFetch("/api/models/versions")).items || []
+        : QCApp.cloudListModelVersions();
+      window._cachedModelVersions = items;
+      if (!items.length) {
+        wrap.innerHTML = `<div class="form-hint">ยังไม่มีประวัติเวอร์ชันโมเดล — กดเทรน AI ด้านบนเพื่อสร้างเวอร์ชันแรก</div>`;
+        return;
+      }
+      wrap.innerHTML = items
+        .map((m) => {
+          const vm = m.validation_metrics || {};
+          const metricLine = vm.f1 != null
+            ? `Val: F1 ${(vm.f1 * 100).toFixed(1)}% · Prec ${(vm.precision * 100).toFixed(1)}% · Rec ${(vm.recall * 100).toFixed(1)}% · FPR ${(vm.fpr * 100).toFixed(1)}% · mAP ${vm.map_50 || "N/A"}`
+            : "ยังไม่ได้รัน Validation";
+          const statusBadge = m.is_active
+            ? `<span class="badge badge-ok">ACTIVE · APPROVED</span>`
+            : m.approval_status === "CANDIDATE"
+            ? `<span class="badge badge-review">CANDIDATE</span>`
+            : `<span class="badge badge-neutral">ARCHIVED</span>`;
+          const actionBtn = m.is_active
+            ? ""
+            : m.approval_status === "CANDIDATE"
+            ? `<button type="button" class="btn btn-ok btn-sm" onclick="window._approveModel('${QCApp.escapeHtml(m.model_id)}')">Approve</button>`
+            : `<button type="button" class="btn btn-secondary btn-sm" onclick="window._rollbackModel('${QCApp.escapeHtml(m.model_id)}')">Rollback</button>`;
+          return `
+            <div class="list-row">
+              <div class="list-meta">
+                <div class="list-title">${QCApp.escapeHtml(m.product_id)} · ${QCApp.escapeHtml(m.model_type.toUpperCase())} ${QCApp.escapeHtml(m.version)} ${statusBadge}</div>
+                <div class="list-sub">ID: ${QCApp.escapeHtml(m.model_id)} · Dataset: ${QCApp.escapeHtml(m.dataset_version || "-")} · ${QCApp.formatDateTime(m.created_at)}</div>
+                <div class="list-sub">${QCApp.escapeHtml(metricLine)}</div>
+              </div>
+              ${actionBtn}
+            </div>`;
+        })
+        .join("");
+    } catch {
+      wrap.innerHTML = `<div class="form-hint">ไม่สามารถโหลดรายการ Model Versions ได้</div>`;
+    }
+  }
+
+  window._approveModel = async (modelId) => {
+    try {
+      if (usePythonBackend) {
+        await QCApp.apiFetch(`/api/models/versions/${encodeURIComponent(modelId)}/approve`, { method: "POST" });
+      } else {
+        await QCApp.cloudApproveModelVersion(modelId);
+      }
+      QCApp.showToast(`อนุมัติและเปิดใช้งานโมเดล ${modelId} แล้ว`, "success");
+      await Promise.all([loadModelVersions(), loadTrainingStatus()]);
+      QCLayout.refreshStatusPills();
+    } catch (err) {
+      QCApp.showToast(err.message, "error");
+    }
+  };
+
+  window._rollbackModel = async (modelId) => {
+    if (!confirm(`ต้องการ Rollback กลับไปใช้โมเดล ${modelId} ใช่หรือไม่?`)) return;
+    try {
+      if (usePythonBackend) {
+        await QCApp.apiFetch(`/api/models/versions/${encodeURIComponent(modelId)}/rollback`, { method: "POST" });
+      } else {
+        await QCApp.cloudApproveModelVersion(modelId);
+      }
+      QCApp.showToast(`Rollback กลับไปใช้โมเดล ${modelId} สำเร็จ`, "success");
+      await Promise.all([loadModelVersions(), loadTrainingStatus()]);
+      QCLayout.refreshStatusPills();
+    } catch (err) {
+      QCApp.showToast(err.message, "error");
+    }
+  };
 
   window._setPrimarySample = async (id, pid) => {
     try {
@@ -531,16 +734,24 @@
         targetPid
       );
 
-      const { synced } = await QCApp.cloudSaveBrowserModel(model, targetPid);
+      const regVer = await QCApp.cloudRegisterModelVersion(model, {
+        productId: targetPid,
+        modelType: "patchcore",
+        datasetVersion: `ds-${model.ok_count}ok-${model.ng_count}ng`,
+        trainingParams: { engine: model.engine, grid_n: model.grid_n, ok_count: model.ok_count, ng_count: model.ng_count },
+      });
       updateTrainingUI({
         status: "completed",
         progress: 100,
-        stage: `PatchCore v4 Ready (${targetPid})`,
-        message: `เรียนรู้สำเร็จจาก OK ${model.ok_count} รูป / NG ${model.ng_count} รูป · Base Mean=${model.calibration.ok_global_mean} / Max=${model.calibration.ok_global_max} / Std=${model.calibration.ok_global_std} · Th=${model.calibration.global_threshold}${
-          synced ? " · บันทึก Supabase แล้ว" : ""
+        stage: `PatchCore v4 ${regVer.version} (${regVer.approval_status})`,
+        message: `เรียนรู้สำเร็จจาก OK ${model.ok_count} รูป / NG ${model.ng_count} รูป · Base Mean=${model.calibration.ok_global_mean} / Max=${model.calibration.ok_global_max} / Std=${model.calibration.ok_global_std} · Th=${model.calibration.global_threshold} · ${
+          regVer.approval_status === "CANDIDATE"
+            ? "บันทึกเป็น CANDIDATE (ไม่ทับโมเดลใช้งานจริง — กด Approve ในส่วน Model Versions หลังตรวจ Validation)"
+            : "เปิดใช้งานเป็น Active Model แล้ว"
         }`,
       });
-      QCApp.showToast("AI เรียนรู้สำเร็จ! ไปที่หน้า Inspect เพื่อถ่ายตรวจสินค้าได้เลย", "success", 4500);
+      await loadModelVersions();
+      QCApp.showToast(`เทรน PatchCore ${regVer.version} (${regVer.approval_status}) สำเร็จ`, "success", 4500);
       QCLayout.refreshStatusPills();
     } catch (err) {
       updateTrainingUI({ status: "failed", progress: 0, stage: "Failed", message: err.message });
@@ -667,10 +878,13 @@
     document.getElementById("product-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const dbId = document.getElementById("prod-db-id").value;
+      const critZonesRaw = (document.getElementById("prod-critical-zones")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const defCritRaw = (document.getElementById("prod-defect-criteria")?.value || "").split(",").map((s) => QCApp.normalizeDefectCode(s)).filter(Boolean);
       const payload = {
         product_id: document.getElementById("prod-id").value.trim(),
         part_number: document.getElementById("prod-part").value.trim(),
         product_name: document.getElementById("prod-name").value.trim(),
+        product_category: document.getElementById("prod-category")?.value || "GENERAL",
         material: document.getElementById("prod-material").value.trim(),
         work_order: document.getElementById("prod-wo").value.trim(),
         standard_width_mm: parseFloatOrNull(document.getElementById("prod-width").value),
@@ -678,6 +892,12 @@
         tolerance_mm: parseFloat(document.getElementById("prod-tol").value || "2.0"),
         pixels_per_mm: parseFloat(document.getElementById("prod-ppm").value || "0"),
         defect_only_mode: document.getElementById("prod-defect-only").checked,
+        critical_zones: critZonesRaw.map((name) => ({ name })),
+        defect_criteria: defCritRaw,
+        calibration: {
+          patchcore_threshold: parseFloat(document.getElementById("prod-pc-thresh")?.value || "1.25"),
+          shape_ar_tolerance: parseFloat(document.getElementById("prod-ar-tol")?.value || "24") / 100.0,
+        },
       };
       try {
         if (usePythonBackend) {
@@ -773,6 +993,7 @@
     document.getElementById("prod-id").value = p.product_id || "";
     document.getElementById("prod-part").value = p.part_number || "";
     document.getElementById("prod-name").value = p.product_name || "";
+    if (document.getElementById("prod-category")) document.getElementById("prod-category").value = p.product_category || "GENERAL";
     document.getElementById("prod-material").value = p.material || "";
     document.getElementById("prod-wo").value = p.work_order || "";
     document.getElementById("prod-width").value = p.standard_width_mm ?? "";
@@ -780,6 +1001,10 @@
     document.getElementById("prod-tol").value = p.tolerance_mm ?? 2.0;
     document.getElementById("prod-ppm").value = p.pixels_per_mm ?? 0;
     document.getElementById("prod-defect-only").checked = Boolean(p.defect_only_mode ?? true);
+    if (document.getElementById("prod-pc-thresh")) document.getElementById("prod-pc-thresh").value = p.calibration?.patchcore_threshold ?? 1.25;
+    if (document.getElementById("prod-ar-tol")) document.getElementById("prod-ar-tol").value = Math.round(((p.calibration?.shape_ar_tolerance ?? 0.24) * 100));
+    if (document.getElementById("prod-critical-zones")) document.getElementById("prod-critical-zones").value = (p.critical_zones || []).map((z) => z.name || z).join(", ");
+    if (document.getElementById("prod-defect-criteria")) document.getElementById("prod-defect-criteria").value = (p.defect_criteria || []).join(", ");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -1021,8 +1246,30 @@
         const recall = tp + fn > 0 ? tp / (tp + fn) : 0;
         const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
         const fpr = totalOk > 0 ? fp / totalOk : 0;
+        // Honest mAP@0.5: requires box-level Ground Truth; never fabricate mAP from image-level labels!
+        const map50 = "N/A (Image-Level · ต้องมี Box GT สำหรับ YOLO mAP)";
 
-        document.getElementById("val-model-version-badge").textContent = `${pid} · ${usePythonBackend ? "Python Anomalib" : QCBrowserVision.MODEL_VERSION}`;
+        // Save validation metrics onto latest CANDIDATE or ACTIVE model version for this product
+        const latestVer = (window._cachedModelVersions || []).find((m) => m.product_id === pid);
+        if (latestVer) {
+          const metricsObj = { total_ok: totalOk, total_ng: totalNg, tp, tn, fp, fn, precision: Number(precision.toFixed(4)), recall: Number(recall.toFixed(4)), f1: Number(f1.toFixed(4)), fpr: Number(fpr.toFixed(4)), map_50: "N/A" };
+          try {
+            if (usePythonBackend) {
+              await QCApp.apiFetch(`/api/models/versions/${encodeURIComponent(latestVer.model_id)}/metrics`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ metrics: metricsObj }),
+              });
+            } else {
+              await QCApp.cloudSaveValidationMetrics(latestVer.model_id, metricsObj);
+            }
+            await loadModelVersions();
+          } catch {
+            // non-fatal
+          }
+        }
+
+        document.getElementById("val-model-version-badge").textContent = `${pid} · ${latestVer ? latestVer.version : (usePythonBackend ? "Python Anomalib" : QCBrowserVision.MODEL_VERSION)}`;
         document.getElementById("val-results-wrap").classList.remove("hidden");
         document.getElementById("val-metrics-grid").innerHTML = `
           <div class="kv-item"><div class="kv-k">OK / NG Samples</div><div class="kv-v tabular">OK: ${totalOk} · NG: ${totalNg}</div></div>
@@ -1030,7 +1277,7 @@
           <div class="kv-item"><div class="kv-k">Precision</div><div class="kv-v tabular">${(precision * 100).toFixed(1)}%</div></div>
           <div class="kv-item"><div class="kv-k">Recall</div><div class="kv-v tabular">${(recall * 100).toFixed(1)}%</div></div>
           <div class="kv-item"><div class="kv-k">F1 Score</div><div class="kv-v tabular">${(f1 * 100).toFixed(1)}%</div></div>
-          <div class="kv-item"><div class="kv-k">REVIEW (OK / NG)</div><div class="kv-v tabular">${revOk} / ${revNg}</div></div>
+          <div class="kv-item"><div class="kv-k">mAP@0.5 / REVIEW</div><div class="kv-v tabular" style="font-size:12px;">${map50} · REV ${revOk}/${revNg}</div></div>
         `;
         document.getElementById("val-confusion-matrix").innerHTML = `
           <div class="kv-item" style="border-color:var(--ok-border);background:var(--ok-soft);"><div class="kv-k">True Negative (OK → OK)</div><div class="kv-v tabular" style="font-size:20px;color:var(--ok-text);">${tn}</div></div>

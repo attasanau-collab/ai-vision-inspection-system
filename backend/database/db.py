@@ -37,12 +37,14 @@ DEFAULT_SETTINGS = {
     "patchcore_threshold": "1.25",
     "use_foreground_isolation": "true",
     "defect_classes": json.dumps([
-        "Scratch",
-        "Crack",
-        "Dent",
-        "Missing Part",
-        "Surface Defect",
-        "Misalignment",
+        "CRACK",
+        "MISSING_PART",
+        "SCRATCH",
+        "DEFORMATION",
+        "HOLE_MISALIGNMENT",
+        "ASSEMBLY_MISSING",
+        "CORROSION_SURFACE",
+        "OTHER_DEFECT",
     ]),
     "opencv_canny_low": "60",
     "opencv_canny_high": "160",
@@ -80,6 +82,7 @@ def init_db() -> None:
             product_id TEXT NOT NULL UNIQUE,
             part_number TEXT NOT NULL DEFAULT '',
             product_name TEXT NOT NULL,
+            product_category TEXT NOT NULL DEFAULT 'GENERAL',
             material TEXT NOT NULL DEFAULT '',
             work_order TEXT NOT NULL DEFAULT '',
             standard_width_mm REAL,
@@ -87,6 +90,10 @@ def init_db() -> None:
             tolerance_mm REAL DEFAULT 2.0,
             pixels_per_mm REAL DEFAULT 0.0,
             defect_only_mode INTEGER NOT NULL DEFAULT 1,
+            critical_zones_json TEXT NOT NULL DEFAULT '[]',
+            defect_criteria_json TEXT NOT NULL DEFAULT '[]',
+            calibration_json TEXT NOT NULL DEFAULT '{}',
+            active_models_json TEXT NOT NULL DEFAULT '{}',
             notes TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -100,6 +107,7 @@ def init_db() -> None:
             product_name TEXT NOT NULL DEFAULT '',
             material TEXT NOT NULL DEFAULT '',
             work_order TEXT NOT NULL DEFAULT '',
+            camera_angle TEXT NOT NULL DEFAULT 'Front',
             original_image_path TEXT NOT NULL,
             annotated_image_path TEXT NOT NULL DEFAULT '',
             multi_angle_paths TEXT NOT NULL DEFAULT '[]',
@@ -190,12 +198,53 @@ def init_db() -> None:
             image_width INTEGER NOT NULL DEFAULT 0,
             image_height INTEGER NOT NULL DEFAULT 0,
             sample_type TEXT NOT NULL DEFAULT 'NG',
+            dataset_status TEXT NOT NULL DEFAULT 'VERIFIED',
+            camera_angle TEXT NOT NULL DEFAULT 'Front',
+            roi_bbox_json TEXT NOT NULL DEFAULT '[]',
+            ai_pre_annotations_json TEXT NOT NULL DEFAULT '[]',
+            source_inspection_code TEXT NOT NULL DEFAULT '',
+            is_primary INTEGER NOT NULL DEFAULT 0,
             annotations_json TEXT NOT NULL DEFAULT '[]',
             notes TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS model_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            model_id TEXT NOT NULL UNIQUE,
+            product_id TEXT NOT NULL DEFAULT 'GENERAL',
+            product_category TEXT NOT NULL DEFAULT 'GENERAL',
+            model_type TEXT NOT NULL DEFAULT 'patchcore',
+            version TEXT NOT NULL,
+            dataset_version TEXT NOT NULL DEFAULT 'ds-1',
+            artifact_path TEXT NOT NULL DEFAULT '',
+            training_params_json TEXT NOT NULL DEFAULT '{}',
+            validation_metrics_json TEXT NOT NULL DEFAULT '{}',
+            approval_status TEXT NOT NULL DEFAULT 'CANDIDATE',
+            is_active INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
         """
     )
+
+    # Safe schema migrations for existing SQLite databases
+    def _ensure_col(table: str, col: str, ddl: str) -> None:
+        existing_cols = {r["name"] for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+        if col not in existing_cols:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    _ensure_col("products", "product_category", "TEXT NOT NULL DEFAULT 'GENERAL'")
+    _ensure_col("products", "critical_zones_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_col("products", "defect_criteria_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_col("products", "calibration_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_col("products", "active_models_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_col("inspection_records", "camera_angle", "TEXT NOT NULL DEFAULT 'Front'")
+    _ensure_col("training_samples", "dataset_status", "TEXT NOT NULL DEFAULT 'VERIFIED'")
+    _ensure_col("training_samples", "camera_angle", "TEXT NOT NULL DEFAULT 'Front'")
+    _ensure_col("training_samples", "roi_bbox_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_col("training_samples", "ai_pre_annotations_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_col("training_samples", "source_inspection_code", "TEXT NOT NULL DEFAULT ''")
+    _ensure_col("training_samples", "is_primary", "INTEGER NOT NULL DEFAULT 0")
 
     now = utc_now_iso()
     for key, val in DEFAULT_SETTINGS.items():
